@@ -1,0 +1,21 @@
+# Personal learning notes: per-file walkthroughs, architecture diagrams, decisions log.
+# Kept local only — not part of the project's professional documentation (see docs/).
+/private/
+
+# Go
+/bin/
+*.exe
+*.test
+*.out
+
+# Env / secrets
+.env
+.env.*
+!.env.example
+
+# Editor
+.vscode/
+.idea/
+
+# Claude Code local tool config
+.claude/
