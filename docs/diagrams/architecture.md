@@ -13,24 +13,33 @@ flowchart TB
     Client["Client app<br/>(web/mobile)"]
 
     subgraph API["Go API service (single binary)"]
-        Router["httpserver<br/>routing, middleware"]
-        AuthPkg["internal/auth<br/>register, login, sessions"]
+        Router["httpserver<br/>route table, health check"]
+        AuthPkg["internal/auth<br/>register, login, logout, sessions,<br/>RequireAuth middleware"]
         LifestylePkg["internal/lifestyle<br/>categories, habits, entries, streaks"]
         GoalsPkg["internal/goals<br/>goal CRUD, progress calc"]
+        JSONPkg["internal/platform/httpjson<br/>JSON request/response helpers"]
         DBPkg["internal/platform/db<br/>connection pool"]
     end
 
     PG[("PostgreSQL")]
 
-    Client -->|REST/JSON| Router
+    Client -->|REST/JSON + Bearer token| Router
     Router --> AuthPkg
     Router --> LifestylePkg
     Router --> GoalsPkg
+    AuthPkg --> JSONPkg
     AuthPkg --> DBPkg
+    LifestylePkg -.userID from request context.-> AuthPkg
+    GoalsPkg -.userID from request context.-> AuthPkg
     LifestylePkg --> DBPkg
     GoalsPkg --> DBPkg
     DBPkg --> PG
 ```
+
+Protected routes are wrapped in `auth.RequireAuth`, which resolves the Bearer
+token to a session and puts the user ID in the request context. Domain
+packages read it from there and pass it into every query, so a request can
+only ever touch its own user's data.
 
 ## Target — Event-Driven (Milestone 6+)
 

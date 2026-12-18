@@ -57,15 +57,17 @@ Full current-state and target-state diagrams: [docs/diagrams/architecture.md](do
 |---|---|---|
 | Language | Go | Explicit error handling and goroutines fit the concurrent worker/consumer code later milestones need |
 | Database | PostgreSQL (via [pgx](https://github.com/jackc/pgx)) | Strong consistency for user-owned records; native driver over `database/sql` since there's no plan to swap databases |
+| Migrations | [golang-migrate](https://github.com/golang-migrate/migrate) | Plain paired up/down SQL files, applied explicitly rather than on app startup |
+| Auth | Argon2id + opaque session tokens | Memory-hard password hashing; DB-backed sessions (stored hashed) so logout revokes immediately, with no signing keys to manage |
 | Local dev | Docker Compose | One-command Postgres for local development |
 | *Planned* | Kafka, Prometheus, Grafana | Async event processing and observability — introduced in later milestones, not up front |
 
 ## Roadmap
 
 - [x] **1. Product & domain modeling**
-- [x] **2. Repo scaffold + service boundaries** *(current)*
-- [ ] 3. Auth + user isolation
-- [ ] 4. Core entry workflow (categories → habits → entries)
+- [x] **2. Repo scaffold + service boundaries**
+- [x] **3. Auth + user isolation**
+- [ ] 4. Core entry workflow (categories → habits → entries) *(next)*
 - [ ] 5. Goals + streak calculation
 - [ ] 6. Kafka + transactional outbox
 - [ ] 7. Analytics + notification consumers
@@ -75,10 +77,18 @@ Full current-state and target-state diagrams: [docs/diagrams/architecture.md](do
 
 ## Getting started
 
-Requires Go and Docker.
+Requires Go, Docker, and the
+[golang-migrate CLI](https://github.com/golang-migrate/migrate/tree/master/cmd/migrate):
+
+```bash
+go install -tags 'postgres' github.com/golang-migrate/migrate/v4/cmd/migrate@latest
+```
+
+Start Postgres, apply the schema, run the API:
 
 ```bash
 docker compose up -d postgres
+migrate -path migrations -database "postgres://dailysync:dailysync@localhost:5433/dailysync?sslmode=disable" up
 go run ./cmd/api
 ```
 
@@ -87,22 +97,65 @@ curl http://localhost:8080/healthz
 # {"status":"ok"}
 ```
 
+Postgres is published on host port **5433** (not the default 5432) so it
+can run alongside other local Postgres instances.
+
 Config comes from environment variables (`DATABASE_URL`, `PORT`) — see
 [.env.example](.env.example); the defaults already match the Compose
 Postgres service, so no `.env` file is required for local dev.
+
+## API
+
+Authenticated endpoints take `Authorization: Bearer <token>`. Errors are
+always `{"error": "<message>"}`.
+
+| Method | Path | Auth | Responses |
+|---|---|---|---|
+| `GET` | `/healthz` | — | `200` ok · `503` database unreachable |
+| `POST` | `/auth/register` | — | `201` user · `400` invalid input · `409` email taken |
+| `POST` | `/auth/login` | — | `200` `{token, expires_at}` · `401` invalid email or password |
+| `POST` | `/auth/logout` | Bearer | `204` session revoked · `401` |
+| `GET` | `/me` | Bearer | `200` current user · `401` |
+
+Passwords must be 8–128 characters. Emails are stored lowercase, so
+`Bob@Example.com` and `bob@example.com` are the same account. Sessions last
+30 days, and logout revokes the token immediately.
+
+```bash
+curl -X POST http://localhost:8080/auth/register \
+  -H 'Content-Type: application/json' \
+  -d '{"email":"bob@example.com","password":"correct horse battery"}'
+
+TOKEN=$(curl -s -X POST http://localhost:8080/auth/login \
+  -H 'Content-Type: application/json' \
+  -d '{"email":"bob@example.com","password":"correct horse battery"}' | jq -r .token)
+
+curl http://localhost:8080/me -H "Authorization: Bearer $TOKEN"
+curl -X POST http://localhost:8080/auth/logout -H "Authorization: Bearer $TOKEN"
+```
+
+On Windows PowerShell, `curl` is an alias for `Invoke-WebRequest`; use
+`Invoke-RestMethod` instead:
+
+```powershell
+$body = @{ email = "bob@example.com"; password = "correct horse battery" } | ConvertTo-Json
+$login = Invoke-RestMethod -Method Post -Uri http://localhost:8080/auth/login -ContentType application/json -Body $body
+Invoke-RestMethod -Uri http://localhost:8080/me -Headers @{ Authorization = "Bearer $($login.token)" }
+```
 
 ## Project structure
 
 ```
 cmd/api/              # entry point — thin wiring only
 internal/
-  auth/                # accounts, sessions (Milestone 3)
+  auth/                # accounts, sessions, RequireAuth middleware
   lifestyle/           # categories, habits, entries, streaks (Milestone 4)
   goals/               # goal tracking, progress (Milestone 5)
   platform/
     db/                # Postgres connection pool
-    httpserver/         # router, health check
-migrations/            # SQL schema migrations
+    httpjson/          # shared JSON request/response helpers
+    httpserver/        # route table, health check
+migrations/            # SQL schema migrations (golang-migrate)
 docs/
   adr/                 # Architecture Decision Records
   diagrams/            # versioned Mermaid architecture diagrams
