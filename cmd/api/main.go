@@ -9,6 +9,7 @@ import (
 	"syscall"
 	"time"
 
+	"dailysync/internal/auth"
 	"dailysync/internal/platform/db"
 	"dailysync/internal/platform/httpserver"
 )
@@ -21,7 +22,7 @@ func main() {
 
 func run() error {
 	port := getenv("PORT", "8080")
-	databaseURL := getenv("DATABASE_URL", "postgres://dailysync:dailysync@localhost:5432/dailysync?sslmode=disable")
+	databaseURL := getenv("DATABASE_URL", "postgres://dailysync:dailysync@localhost:5433/dailysync?sslmode=disable")
 
 	startupCtx, cancelStartup := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancelStartup()
@@ -32,9 +33,14 @@ func run() error {
 	}
 	defer pool.Close()
 
+	authService, err := auth.NewService(pool)
+	if err != nil {
+		return err
+	}
+
 	server := &http.Server{
 		Addr:    ":" + port,
-		Handler: httpserver.NewRouter(pool),
+		Handler: httpserver.NewRouter(pool, auth.NewHandler(authService)),
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
