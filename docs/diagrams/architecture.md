@@ -15,7 +15,7 @@ flowchart TB
     subgraph API["Go API service (single binary)"]
         Router["httpserver<br/>route table, health check"]
         AuthPkg["internal/auth<br/>register, login, logout, sessions,<br/>RequireAuth middleware"]
-        LifestylePkg["internal/lifestyle<br/>categories, habits, entries, streaks"]
+        LifestylePkg["internal/lifestyle<br/>categories, habits, daily entries"]
         GoalsPkg["internal/goals<br/>goal CRUD, progress calc"]
         JSONPkg["internal/platform/httpjson<br/>JSON request/response helpers"]
         DBPkg["internal/platform/db<br/>connection pool"]
