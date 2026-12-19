@@ -56,6 +56,10 @@ func TestHandlersRequireAuthenticatedUser(t *testing.T) {
 		"get habit":       h.GetHabit,
 		"update habit":    h.UpdateHabit,
 		"delete habit":    h.DeleteHabit,
+		"put entry":       h.PutEntry,
+		"list entries":    h.ListHabitEntries,
+		"day entries":     h.ListDayEntries,
+		"delete entry":    h.DeleteEntry,
 	}
 
 	for name, handle := range handlers {

@@ -2,6 +2,7 @@ package lifestyle
 
 import (
 	"errors"
+	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
 )
@@ -23,8 +24,9 @@ func (e *ValidationError) Error() string {
 
 type Service struct {
 	store *store
+	now   func() time.Time
 }
 
 func NewService(pool *pgxpool.Pool) *Service {
-	return &Service{store: &store{pool: pool}}
+	return &Service{store: &store{pool: pool}, now: time.Now}
 }

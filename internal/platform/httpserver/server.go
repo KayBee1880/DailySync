@@ -36,6 +36,11 @@ func NewRouter(pool *pgxpool.Pool, authHandler *auth.Handler, lifestyleHandler *
 	mux.Handle("PATCH /habits/{id}", protected(lifestyleHandler.UpdateHabit))
 	mux.Handle("DELETE /habits/{id}", protected(lifestyleHandler.DeleteHabit))
 
+	mux.Handle("PUT /habits/{id}/entries/{date}", protected(lifestyleHandler.PutEntry))
+	mux.Handle("GET /habits/{id}/entries", protected(lifestyleHandler.ListHabitEntries))
+	mux.Handle("DELETE /habits/{id}/entries/{date}", protected(lifestyleHandler.DeleteEntry))
+	mux.Handle("GET /entries", protected(lifestyleHandler.ListDayEntries))
+
 	return mux
 }
 
