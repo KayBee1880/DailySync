@@ -67,8 +67,8 @@ Full current-state and target-state diagrams: [docs/diagrams/architecture.md](do
 - [x] **1. Product & domain modeling**
 - [x] **2. Repo scaffold + service boundaries**
 - [x] **3. Auth + user isolation**
-- [ ] 4. Core entry workflow (categories → habits → entries) *(next)*
-- [ ] 5. Goals + streak calculation
+- [x] **4. Core entry workflow (categories → habits → entries)**
+- [ ] 5. Goals + streak calculation *(next)*
 - [ ] 6. Kafka + transactional outbox
 - [ ] 7. Analytics + notification consumers
 - [ ] 8. Retry handling, idempotency, dead-letter queues
@@ -143,13 +143,69 @@ $login = Invoke-RestMethod -Method Post -Uri http://localhost:8080/auth/login -C
 Invoke-RestMethod -Uri http://localhost:8080/me -Headers @{ Authorization = "Bearer $($login.token)" }
 ```
 
+### Tracking: categories → habits → entries
+
+Everything below requires a Bearer token and only ever sees the caller's
+own data. Another user's IDs return `404`, the same as IDs that don't exist.
+
+| Method | Path | Body / query | Responses |
+|---|---|---|---|
+| `POST` | `/categories` | `{name}` | `201` · `400` · `409` name taken |
+| `GET` | `/categories` | — | `200` `{categories: [...]}` |
+| `PATCH` | `/categories/{id}` | `{name}` | `200` · `404` · `409` |
+| `DELETE` | `/categories/{id}` | — | `204` · `404` · `409` category still has habits |
+| `POST` | `/habits` | `{category_id, name, metric_kind, unit?}` | `201` · `400` · `409` |
+| `GET` | `/habits` | `?category_id=` (optional) | `200` `{habits: [...]}` |
+| `GET` | `/habits/{id}` | — | `200` · `404` |
+| `PATCH` | `/habits/{id}` | any of `{name, category_id, unit}` | `200` · `400` · `404` |
+| `DELETE` | `/habits/{id}` | — | `204` (deletes its entries) · `404` |
+| `PUT` | `/habits/{id}/entries/{YYYY-MM-DD}` | `{value, note?}` | `201` created · `200` replaced · `400` · `404` |
+| `GET` | `/habits/{id}/entries` | `?from=YYYY-MM-DD&to=YYYY-MM-DD` (≤ 366 days) | `200` `{entries: [...]}` |
+| `DELETE` | `/habits/{id}/entries/{YYYY-MM-DD}` | — | `204` · `404` |
+| `GET` | `/entries` | `?date=YYYY-MM-DD` | `200` that day's entries across all habits |
+
+Each habit has a **metric kind** that defines what an entry's `value` means:
+
+| `metric_kind` | `value` | `unit` |
+|---|---|---|
+| `boolean` | `1` done / `0` not done | not allowed |
+| `count` | whole number, 0–100000 | optional, e.g. `glasses` |
+| `duration` | whole minutes, 0–1440 | not allowed (always minutes) |
+| `quantity` | > 0, up to 1000000, max 2 decimals | required, e.g. `L`, `km` |
+| `rating` | whole number, 1–10 | not allowed |
+
+- **One entry per habit per day.** `PUT` to the same date replaces the value,
+  so retrying a request can never create a duplicate.
+- **Dates are the user's own calendar day**, sent by the client as
+  `YYYY-MM-DD`; the server does no timezone conversion. Dates more than one
+  day ahead of the server's UTC date are rejected.
+- `metric_kind` can't be changed after creation. In `PATCH /habits/{id}`,
+  `"unit": null` removes the unit; leaving `unit` out keeps it.
+- Values are exact decimals end to end (`numeric` in Postgres, never floats).
+
+```bash
+curl -X POST http://localhost:8080/categories -H "Authorization: Bearer $TOKEN" \
+  -H 'Content-Type: application/json' -d '{"name":"Fitness"}'
+# {"id":"<category-id>","name":"Fitness",...}
+
+curl -X POST http://localhost:8080/habits -H "Authorization: Bearer $TOKEN" \
+  -H 'Content-Type: application/json' \
+  -d '{"category_id":"<category-id>","name":"Water","metric_kind":"quantity","unit":"L"}'
+
+curl -X PUT http://localhost:8080/habits/<habit-id>/entries/2026-12-18 \
+  -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+  -d '{"value":2.5,"note":"after gym"}'
+
+curl "http://localhost:8080/entries?date=2026-12-18" -H "Authorization: Bearer $TOKEN"
+```
+
 ## Project structure
 
 ```
 cmd/api/              # entry point — thin wiring only
 internal/
   auth/                # accounts, sessions, RequireAuth middleware
-  lifestyle/           # categories, habits, entries, streaks (Milestone 4)
+  lifestyle/           # categories, habits, daily entries
   goals/               # goal tracking, progress (Milestone 5)
   platform/
     db/                # Postgres connection pool
