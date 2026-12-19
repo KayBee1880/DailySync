@@ -9,16 +9,32 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"dailysync/internal/auth"
+	"dailysync/internal/lifestyle"
 )
 
-func NewRouter(pool *pgxpool.Pool, authHandler *auth.Handler) http.Handler {
+func NewRouter(pool *pgxpool.Pool, authHandler *auth.Handler, lifestyleHandler *lifestyle.Handler) http.Handler {
 	mux := http.NewServeMux()
+	protected := func(h http.HandlerFunc) http.Handler {
+		return authHandler.RequireAuth(h)
+	}
+
 	mux.HandleFunc("GET /healthz", healthCheckHandler(pool))
 
 	mux.HandleFunc("POST /auth/register", authHandler.Register)
 	mux.HandleFunc("POST /auth/login", authHandler.Login)
-	mux.Handle("POST /auth/logout", authHandler.RequireAuth(http.HandlerFunc(authHandler.Logout)))
-	mux.Handle("GET /me", authHandler.RequireAuth(http.HandlerFunc(authHandler.Me)))
+	mux.Handle("POST /auth/logout", protected(authHandler.Logout))
+	mux.Handle("GET /me", protected(authHandler.Me))
+
+	mux.Handle("POST /categories", protected(lifestyleHandler.CreateCategory))
+	mux.Handle("GET /categories", protected(lifestyleHandler.ListCategories))
+	mux.Handle("PATCH /categories/{id}", protected(lifestyleHandler.RenameCategory))
+	mux.Handle("DELETE /categories/{id}", protected(lifestyleHandler.DeleteCategory))
+
+	mux.Handle("POST /habits", protected(lifestyleHandler.CreateHabit))
+	mux.Handle("GET /habits", protected(lifestyleHandler.ListHabits))
+	mux.Handle("GET /habits/{id}", protected(lifestyleHandler.GetHabit))
+	mux.Handle("PATCH /habits/{id}", protected(lifestyleHandler.UpdateHabit))
+	mux.Handle("DELETE /habits/{id}", protected(lifestyleHandler.DeleteHabit))
 
 	return mux
 }
