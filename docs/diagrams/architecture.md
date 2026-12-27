@@ -16,7 +16,7 @@ flowchart TB
         Router["httpserver<br/>route table, health check"]
         AuthPkg["internal/auth<br/>register, login, logout, sessions,<br/>RequireAuth middleware"]
         LifestylePkg["internal/lifestyle<br/>categories, habits, daily entries"]
-        GoalsPkg["internal/goals<br/>goal CRUD, progress calc"]
+        GoalsPkg["internal/goals<br/>daily goals, streaks (computed on read)"]
         JSONPkg["internal/platform/httpjson<br/>JSON request/response helpers"]
         DBPkg["internal/platform/db<br/>connection pool"]
     end
@@ -31,6 +31,8 @@ flowchart TB
     AuthPkg --> DBPkg
     LifestylePkg -.userID from request context.-> AuthPkg
     GoalsPkg -.userID from request context.-> AuthPkg
+    GoalsPkg -->|habits + recent entries<br/>via a Go interface| LifestylePkg
+    GoalsPkg --> JSONPkg
     LifestylePkg --> DBPkg
     GoalsPkg --> DBPkg
     DBPkg --> PG
@@ -40,6 +42,10 @@ Protected routes are wrapped in `auth.RequireAuth`, which resolves the Bearer
 token to a session and puts the user ID in the request context. Domain
 packages read it from there and pass it into every query, so a request can
 only ever touch its own user's data.
+
+`goals` never queries lifestyle's tables. It reads habits and entries by
+calling `lifestyle` through a small interface, so each package owns its own
+tables. The dependency only points one way (`goals → lifestyle`).
 
 ## Target — Event-Driven (Milestone 6+)
 
