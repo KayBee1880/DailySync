@@ -2,6 +2,7 @@ package lifestyle
 
 import (
 	"context"
+	"fmt"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -55,7 +56,7 @@ func (s *Service) PutEntry(ctx context.Context, userID, habitID, date, value str
 		return Entry{}, false, err
 	}
 
-	canonical, err := parseValue(habit.MetricKind, value)
+	canonical, err := ParseValue(habit.MetricKind, value)
 	if err != nil {
 		return Entry{}, false, err
 	}
@@ -104,6 +105,17 @@ func (s *Service) ListDayEntries(ctx context.Context, userID, date string) ([]Da
 	}
 
 	return s.store.listEntriesForDay(ctx, userID, day)
+}
+
+func (s *Service) RecentEntries(ctx context.Context, userID, habitID string, upTo time.Time, limit int) ([]Entry, error) {
+	if !isUUID(habitID) {
+		return nil, ErrNotFound
+	}
+	if limit <= 0 {
+		return nil, fmt.Errorf("lifestyle: recent entries limit must be positive, got %d", limit)
+	}
+
+	return s.store.listRecentEntries(ctx, userID, habitID, upTo, limit)
 }
 
 func (s *Service) DeleteEntry(ctx context.Context, userID, habitID, date string) error {

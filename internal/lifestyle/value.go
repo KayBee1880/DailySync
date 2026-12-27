@@ -15,7 +15,7 @@ const (
 
 var hundred = big.NewRat(100, 1)
 
-func parseValue(kind MetricKind, raw string) (string, error) {
+func ParseValue(kind MetricKind, raw string) (string, error) {
 	if raw == "" {
 		return "", &ValidationError{Message: "value is required"}
 	}
@@ -60,7 +60,7 @@ func isWholeInRange(r *big.Rat, min, max int64) bool {
 	return r.IsInt() && r.Cmp(big.NewRat(min, 1)) >= 0 && r.Cmp(big.NewRat(max, 1)) <= 0
 }
 
-func formatValue(stored string) string {
+func FormatValue(stored string) string {
 	if !strings.Contains(stored, ".") {
 		return stored
 	}

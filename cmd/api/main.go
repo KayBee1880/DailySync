@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"dailysync/internal/auth"
+	"dailysync/internal/goals"
 	"dailysync/internal/lifestyle"
 	"dailysync/internal/platform/db"
 	"dailysync/internal/platform/httpserver"
@@ -40,10 +41,11 @@ func run() error {
 	}
 
 	lifestyleService := lifestyle.NewService(pool)
+	goalsService := goals.NewService(pool, lifestyleService)
 
 	server := &http.Server{
 		Addr:    ":" + port,
-		Handler: httpserver.NewRouter(pool, auth.NewHandler(authService), lifestyle.NewHandler(lifestyleService)),
+		Handler: httpserver.NewRouter(pool, auth.NewHandler(authService), lifestyle.NewHandler(lifestyleService), goals.NewHandler(goalsService)),
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)

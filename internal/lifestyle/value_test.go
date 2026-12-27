@@ -49,31 +49,31 @@ func TestParseValue(t *testing.T) {
 	}
 
 	for _, tc := range cases {
-		got, err := parseValue(tc.kind, tc.raw)
+		got, err := ParseValue(tc.kind, tc.raw)
 
 		if !tc.valid {
 			var verr *ValidationError
 			if !errors.As(err, &verr) {
-				t.Errorf("parseValue(%s, %q) err = %v; want *ValidationError", tc.kind, tc.raw, err)
+				t.Errorf("ParseValue(%s, %q) err = %v; want *ValidationError", tc.kind, tc.raw, err)
 			}
 			continue
 		}
 
 		if err != nil || got != tc.want {
-			t.Errorf("parseValue(%s, %q) = %q, %v; want %q, nil", tc.kind, tc.raw, got, err, tc.want)
+			t.Errorf("ParseValue(%s, %q) = %q, %v; want %q, nil", tc.kind, tc.raw, got, err, tc.want)
 		}
 	}
 }
 
 func TestParseValueIsExact(t *testing.T) {
-	got, err := parseValue(MetricQuantity, "0.30")
+	got, err := ParseValue(MetricQuantity, "0.30")
 	if err != nil || got != "0.30" {
-		t.Fatalf("parseValue(quantity, 0.30) = %q, %v; decimals must not pick up float error", got, err)
+		t.Fatalf("ParseValue(quantity, 0.30) = %q, %v; decimals must not pick up float error", got, err)
 	}
 }
 
 func TestParseValueUnknownKindIsInternalError(t *testing.T) {
-	_, err := parseValue("minutes", "5")
+	_, err := ParseValue("minutes", "5")
 
 	var verr *ValidationError
 	if err == nil || errors.As(err, &verr) {
@@ -93,8 +93,8 @@ func TestFormatValue(t *testing.T) {
 	}
 
 	for in, want := range cases {
-		if got := formatValue(in); got != want {
-			t.Errorf("formatValue(%q) = %q; want %q", in, got, want)
+		if got := FormatValue(in); got != want {
+			t.Errorf("FormatValue(%q) = %q; want %q", in, got, want)
 		}
 	}
 }

@@ -68,8 +68,8 @@ Full current-state and target-state diagrams: [docs/diagrams/architecture.md](do
 - [x] **2. Repo scaffold + service boundaries**
 - [x] **3. Auth + user isolation**
 - [x] **4. Core entry workflow (categories → habits → entries)**
-- [ ] 5. Goals + streak calculation *(next)*
-- [ ] 6. Kafka + transactional outbox
+- [x] **5. Goals + streak calculation**
+- [ ] 6. Kafka + transactional outbox *(next)*
 - [ ] 7. Analytics + notification consumers
 - [ ] 8. Retry handling, idempotency, dead-letter queues
 - [ ] 9. Dashboards + derived summaries
@@ -199,6 +199,43 @@ curl -X PUT http://localhost:8080/habits/<habit-id>/entries/2026-12-18 \
 curl "http://localhost:8080/entries?date=2026-12-18" -H "Authorization: Bearer $TOKEN"
 ```
 
+### Goals and streaks
+
+A habit can have one daily goal. The streak is the number of consecutive
+days, up to today, that met it.
+
+| Method | Path | Body / query | Responses |
+|---|---|---|---|
+| `PUT` | `/habits/{id}/goal` | `{comparison, target}` | `201` created · `200` replaced · `400` · `404` |
+| `GET` | `/habits/{id}/goal` | — | `200` · `404` no goal, or not your habit |
+| `DELETE` | `/habits/{id}/goal` | — | `204` · `404` |
+| `GET` | `/habits/{id}/streak` | `?today=YYYY-MM-DD` (required) | `200` `{current_streak, done_today, goal}` · `400` · `404` |
+
+- **`comparison`** is `at_least` (e.g. ≥ 8 glasses) or `at_most` (e.g. ≤ 120
+  minutes of screen time). **`target`** follows the habit's
+  `metric_kind` rules above, so a `count` goal must be a whole number.
+- **What counts as a done day:** with a goal, the day's value meets it.
+  Without one, any value above 0 counts. A day with no entry never counts,
+  even for `at_most`.
+- **Today is still in progress.** If today isn't done yet, the streak counts
+  up to yesterday and `done_today` is `false`; it doesn't reset to 0.
+- **`today` is the user's local date**, like entry dates. It must be within
+  one day of the server's UTC date.
+- Streaks are computed from entries on every request and never stored, so
+  editing or deleting a past entry is reflected immediately. Deleting a habit
+  deletes its goal.
+
+```bash
+curl -X PUT http://localhost:8080/habits/<habit-id>/goal \
+  -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+  -d '{"comparison":"at_least","target":8}'
+
+curl "http://localhost:8080/habits/<habit-id>/streak?today=2026-12-27" \
+  -H "Authorization: Bearer $TOKEN"
+# {"habit_id":"<habit-id>","today":"2026-12-27","current_streak":4,"done_today":true,
+#  "goal":{"comparison":"at_least","target":8}}
+```
+
 ## Project structure
 
 ```
@@ -206,7 +243,7 @@ cmd/api/              # entry point — thin wiring only
 internal/
   auth/                # accounts, sessions, RequireAuth middleware
   lifestyle/           # categories, habits, daily entries
-  goals/               # goal tracking, progress (Milestone 5)
+  goals/               # daily goals, streaks computed on read
   platform/
     db/                # Postgres connection pool
     httpjson/          # shared JSON request/response helpers
