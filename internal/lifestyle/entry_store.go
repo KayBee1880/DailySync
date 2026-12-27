@@ -64,6 +64,29 @@ func (s *store) listEntriesForHabit(ctx context.Context, userID, habitID string,
 	return entries, nil
 }
 
+func (s *store) listRecentEntries(ctx context.Context, userID, habitID string, upTo time.Time, limit int) ([]Entry, error) {
+	rows, err := s.pool.Query(ctx,
+		`SELECT `+entryColumns+`
+		 FROM entries
+		 WHERE user_id = $1 AND habit_id = $2 AND entry_date <= $3
+		 ORDER BY entry_date DESC
+		 LIMIT $4`,
+		userID, habitID, upTo, limit,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("lifestyle: select recent entries: %w", err)
+	}
+
+	entries, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (Entry, error) {
+		return scanEntry(row)
+	})
+	if err != nil {
+		return nil, fmt.Errorf("lifestyle: scan recent entries: %w", err)
+	}
+
+	return entries, nil
+}
+
 func (s *store) listEntriesForDay(ctx context.Context, userID string, day time.Time) ([]DayEntry, error) {
 	rows, err := s.pool.Query(ctx,
 		`SELECT e.id, e.habit_id, e.entry_date, e.value::text, e.note, e.created_at, e.updated_at,

@@ -44,7 +44,7 @@ func toEntryResponse(e Entry) entryResponse {
 		ID:        e.ID,
 		HabitID:   e.HabitID,
 		Date:      e.Date.Format(dateLayout),
-		Value:     json.Number(formatValue(e.Value)),
+		Value:     json.Number(FormatValue(e.Value)),
 		Note:      e.Note,
 		CreatedAt: e.CreatedAt.UTC(),
 		UpdatedAt: e.UpdatedAt.UTC(),
