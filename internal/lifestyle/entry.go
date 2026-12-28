@@ -61,7 +61,7 @@ func (s *Service) PutEntry(ctx context.Context, userID, habitID, date, value str
 		return Entry{}, false, err
 	}
 
-	return s.store.upsertEntry(ctx, userID, habitID, day, canonical, normalizedNote)
+	return s.store.upsertEntry(ctx, userID, habit, day, canonical, normalizedNote)
 }
 
 func (s *Service) ListHabitEntries(ctx context.Context, userID, habitID, from, to string) ([]Entry, error) {

@@ -7,6 +7,8 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+
+	"dailysync/internal/platform/outbox"
 )
 
 const entryColumns = `id, habit_id, entry_date, value::text, note, created_at, updated_at`
@@ -17,26 +19,33 @@ func scanEntry(row pgx.Row) (Entry, error) {
 	return e, err
 }
 
-func (s *store) upsertEntry(ctx context.Context, userID, habitID string, day time.Time, value string, note *string) (Entry, bool, error) {
+func (s *store) upsertEntry(ctx context.Context, userID string, habit Habit, day time.Time, value string, note *string) (Entry, bool, error) {
 	var e Entry
 	var inserted bool
-	err := s.pool.QueryRow(ctx,
-		`INSERT INTO entries (user_id, habit_id, entry_date, value, note)
-		 VALUES ($1, $2, $3, $4, $5)
-		 ON CONFLICT (habit_id, entry_date) DO UPDATE
-		 SET value = EXCLUDED.value, note = EXCLUDED.note, updated_at = now()
-		 WHERE entries.user_id = EXCLUDED.user_id
-		 RETURNING `+entryColumns+`, created_at = updated_at`,
-		userID, habitID, day, value, note,
-	).Scan(&e.ID, &e.HabitID, &e.Date, &e.Value, &e.Note, &e.CreatedAt, &e.UpdatedAt, &inserted)
+	err := pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
+		err := tx.QueryRow(ctx,
+			`INSERT INTO entries (user_id, habit_id, entry_date, value, note)
+			 VALUES ($1, $2, $3, $4, $5)
+			 ON CONFLICT (habit_id, entry_date) DO UPDATE
+			 SET value = EXCLUDED.value, note = EXCLUDED.note, updated_at = now()
+			 WHERE entries.user_id = EXCLUDED.user_id
+			 RETURNING `+entryColumns+`, created_at = updated_at`,
+			userID, habit.ID, day, value, note,
+		).Scan(&e.ID, &e.HabitID, &e.Date, &e.Value, &e.Note, &e.CreatedAt, &e.UpdatedAt, &inserted)
 
-	switch {
-	case errors.Is(err, pgx.ErrNoRows):
-		return Entry{}, false, ErrNotFound
-	case pgErrorCode(err) == pgForeignKeyViolation:
-		return Entry{}, false, ErrNotFound
-	case err != nil:
-		return Entry{}, false, fmt.Errorf("lifestyle: upsert entry: %w", err)
+		switch {
+		case errors.Is(err, pgx.ErrNoRows):
+			return ErrNotFound
+		case pgErrorCode(err) == pgForeignKeyViolation:
+			return ErrNotFound
+		case err != nil:
+			return fmt.Errorf("lifestyle: upsert entry: %w", err)
+		}
+
+		return outbox.Enqueue(ctx, tx, entryLoggedMessage(userID, habit.MetricKind, e, inserted))
+	})
+	if err != nil {
+		return Entry{}, false, err
 	}
 
 	return e, inserted, nil

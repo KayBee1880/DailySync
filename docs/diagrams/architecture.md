@@ -21,7 +21,9 @@ flowchart TB
         DBPkg["internal/platform/db<br/>connection pool"]
     end
 
-    PG[("PostgreSQL")]
+    PG[("PostgreSQL<br/>domain tables + outbox")]
+    Relay["cmd/outbox-relay<br/>(separate process)"]
+    Kafka[["Kafka<br/>dailysync.entries"]]
 
     Client -->|REST/JSON + Bearer token| Router
     Router --> AuthPkg
@@ -36,6 +38,8 @@ flowchart TB
     LifestylePkg --> DBPkg
     GoalsPkg --> DBPkg
     DBPkg --> PG
+    Relay -->|poll unpublished,<br/>mark sent| PG
+    Relay -->|EntryLogged,<br/>key = user_id| Kafka
 ```
 
 Protected routes are wrapped in `auth.RequireAuth`, which resolves the Bearer
@@ -47,13 +51,21 @@ only ever touch its own user's data.
 calling `lifestyle` through a small interface, so each package owns its own
 tables. The dependency only points one way (`goals → lifestyle`).
 
-## Target — Event-Driven (Milestone 6+)
+**Events (Milestone 6):** saving an entry also writes an `EntryLogged` row
+to an `outbox` table **in the same transaction**, so the event exists if
+and only if the entry was saved. A separate process, `cmd/outbox-relay`,
+publishes outbox rows to Kafka (keyed by user, so each user's events stay in
+order) and marks them sent. The API never talks to Kafka, so a broker outage
+delays events but never fails a request. Delivery is at-least-once; every
+event has an `event_id` for consumers to deduplicate on.
 
-Writes emit domain events via a transactional outbox once the analytics and
-notification workers exist to consume them — the outbox guarantees an event
-is published if and only if its database transaction actually committed,
-avoiding the dual-write problem of publishing directly from the request
-path.
+## Target — Event-Driven (Milestone 7+)
+
+The outbox and relay have existed since Milestone 6. Next come the
+analytics and notification workers that consume the events. The outbox
+guarantees an event is published if and only if its database transaction
+actually committed, avoiding the dual-write problem of publishing directly
+from the request path.
 
 ```mermaid
 flowchart TB
@@ -69,7 +81,7 @@ flowchart TB
 
     PG[("PostgreSQL<br/>domain tables + outbox table")]
     Publisher["Outbox publisher"]
-    Kafka[["Kafka<br/>HabitCompleted, EntryCreated, ..."]]
+    Kafka[["Kafka<br/>EntryLogged, EntryDeleted, ..."]]
 
     AnalyticsWorker["Analytics worker<br/>daily/weekly summaries, streaks"]
     NotificationWorker["Notification worker<br/>reminders, milestones"]
