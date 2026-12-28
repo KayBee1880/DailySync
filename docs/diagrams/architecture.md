@@ -18,20 +18,23 @@ flowchart TB
         LifestylePkg["internal/lifestyle<br/>categories, habits, daily entries"]
         GoalsPkg["internal/goals<br/>daily goals, streaks (computed on read)"]
         AnalyticsPkg["internal/analytics<br/>weekly summaries (read side)"]
+        NotificationsPkg["internal/notifications<br/>streak notifications (read side)"]
         JSONPkg["internal/platform/httpjson<br/>JSON request/response helpers"]
         DBPkg["internal/platform/db<br/>connection pool"]
     end
 
-    PG[("PostgreSQL<br/>domain tables + outbox<br/>+ analytics tables")]
+    PG[("PostgreSQL<br/>domain tables + outbox<br/>+ analytics and notifications tables")]
     Relay["cmd/outbox-relay<br/>(separate process)"]
     Kafka[["Kafka<br/>dailysync.entries"]]
     Worker["cmd/analytics-worker<br/>(separate process)"]
+    NotifyWorker["cmd/notification-worker<br/>(separate process)"]
 
     Client -->|REST/JSON + Bearer token| Router
     Router --> AuthPkg
     Router --> LifestylePkg
     Router --> GoalsPkg
     Router --> AnalyticsPkg
+    Router --> NotificationsPkg
     AuthPkg --> JSONPkg
     AuthPkg --> DBPkg
     LifestylePkg -.userID from request context.-> AuthPkg
@@ -42,11 +45,15 @@ flowchart TB
     GoalsPkg --> DBPkg
     AnalyticsPkg -->|habit ownership<br/>via a Go interface| LifestylePkg
     AnalyticsPkg --> DBPkg
+    NotificationsPkg --> DBPkg
     DBPkg --> PG
     Relay -->|poll unpublished,<br/>mark sent| PG
     Relay -->|entry events,<br/>key = user_id| Kafka
     Kafka -->|consumer group| Worker
     Worker -->|dedupe + update summaries,<br/>one transaction per event| PG
+    Kafka -->|second consumer group| NotifyWorker
+    NotifyWorker -->|streaks via goals' code| GoalsPkg
+    NotifyWorker -->|dedupe + award milestones| PG
 ```
 
 Protected routes are wrapped in `auth.RequireAuth`, which resolves the Bearer
@@ -75,11 +82,18 @@ foreign keys into lifestyle's; deletes reach them as events, as they would
 if analytics had its own database. The numbers are eventually consistent:
 they lag a write by about a second, and catch up if the worker was down.
 
-## Target — Event-Driven (Milestone 7b+)
+**Notifications (Milestone 7b):** `cmd/notification-worker` is a second,
+independent consumer group on the same topic. When an entry brings a habit's
+streak (as of the event's day) to 3, 7, 30 or 100 days, it records an in-app
+notification, once per unbroken run. It gets streaks by calling goals' code
+in-process, never goals' tables. The API lists them at `GET /notifications`
+and marks them read at `POST /notifications/{id}/read`.
 
-The outbox and relay have existed since Milestone 6, and the analytics
-worker since Milestone 7a. Next come the notification worker and, in
-Milestone 8, retries with a dead-letter topic. The outbox
+## Target — Event-Driven (Milestone 8+)
+
+The outbox and relay have existed since Milestone 6, and both workers since
+Milestone 7. Next, in Milestone 8, come retry limits with a dead-letter
+topic. The outbox
 guarantees an event is published if and only if its database transaction
 actually committed, avoiding the dual-write problem of publishing directly
 from the request path.
@@ -101,7 +115,7 @@ flowchart TB
     Kafka[["Kafka<br/>EntryLogged, EntryDeleted, ..."]]
 
     AnalyticsWorker["Analytics worker<br/>weekly summaries"]
-    NotificationWorker["Notification worker<br/>reminders, milestones"]
+    NotificationWorker["Notification worker<br/>streak milestones, reminders later"]
     DLQ[["Dead-letter topic"]]
 
     Client -->|REST/JSON| Router

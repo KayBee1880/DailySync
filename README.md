@@ -40,17 +40,20 @@ reviewable milestones, each with its reasoning documented before the code:
 
 A Go API service (`cmd/api`) with internal packages split by domain, one
 Postgres database, a separate outbox relay (`cmd/outbox-relay`) that
-publishes events to Kafka, and an analytics worker (`cmd/analytics-worker`)
-that consumes them. The API never talks to Kafka directly.
+publishes events to Kafka, and two workers that consume them independently:
+analytics (`cmd/analytics-worker`) and notifications
+(`cmd/notification-worker`). The API never talks to Kafka directly.
 
 ```mermaid
 flowchart LR
-    Client["Client app"] -->|REST/JSON| API["Go API service<br/>(auth · lifestyle · goals · analytics)"]
+    Client["Client app"] -->|REST/JSON| API["Go API service<br/>(auth · lifestyle · goals · analytics · notifications)"]
     API -->|data + outbox rows,<br/>one transaction| PG[("PostgreSQL")]
     Relay["Outbox relay"] -->|poll, mark sent| PG
     Relay -->|events| Kafka[["Kafka"]]
     Kafka -->|events| Worker["Analytics worker"]
     Worker -->|weekly summaries| PG
+    Kafka -->|events| Notify["Notification worker"]
+    Notify -->|streak notifications| PG
 ```
 
 Full current-state and target-state diagrams: [docs/diagrams/architecture.md](docs/diagrams/architecture.md).
@@ -75,8 +78,8 @@ Full current-state and target-state diagrams: [docs/diagrams/architecture.md](do
 - [x] **4. Core entry workflow (categories → habits → entries)**
 - [x] **5. Goals + streak calculation**
 - [x] **6. Kafka + transactional outbox**
-- [ ] 7. Analytics + notification consumers *(in progress: analytics worker done, notifications next)*
-- [ ] 8. Retry handling, idempotency, dead-letter queues
+- [x] **7. Analytics + notification consumers**
+- [ ] 8. Retry handling, idempotency, dead-letter queues *(next)*
 - [ ] 9. Dashboards + derived summaries
 - [ ] 10. Observability, benchmarking, failure testing, deployment automation
 
@@ -90,7 +93,7 @@ go install -tags 'postgres' github.com/golang-migrate/migrate/v4/cmd/migrate@lat
 ```
 
 Start Postgres and Kafka, apply the schema, then run the API, the outbox
-relay and the analytics worker (each in its own terminal):
+relay and the two workers (each in its own terminal):
 
 ```bash
 docker compose up -d
@@ -98,16 +101,17 @@ migrate -path migrations -database "postgres://dailysync:dailysync@localhost:543
 go run ./cmd/api
 go run ./cmd/outbox-relay
 go run ./cmd/analytics-worker
+go run ./cmd/notification-worker
 ```
 
 Wait for `docker compose ps` to show Kafka as `(healthy)` before starting the
-relay and the worker. The API works without Kafka, the relay or the worker:
-events wait in the outbox until they can be published, and weekly summaries
-catch up when the worker returns. For the API alone, `docker compose up -d
+relay and the workers. The API works without Kafka, the relay or the
+workers: events wait in the outbox until they can be published, and weekly
+summaries and notifications catch up when the workers return. For the API alone, `docker compose up -d
 postgres` is enough.
 
-Tests: `go test ./...` needs nothing running. The analytics database tests
-are skipped unless `DAILYSYNC_TEST_DATABASE_URL` points at a migrated
+Tests: `go test ./...` needs nothing running. The analytics and
+notifications database tests are skipped unless `DAILYSYNC_TEST_DATABASE_URL` points at a migrated
 Postgres (the dev database is fine; they use random IDs and clean up).
 
 ```bash
@@ -279,6 +283,34 @@ curl "http://localhost:8080/habits/<habit-id>/weekly?from=2026-12-14&to=2026-12-
 #  {"week_start":"2026-12-21","days_logged":0,"total":0,"average":null}]}
 ```
 
+### Notifications
+
+When an entry brings a habit's streak to **3, 7, 30 or 100 days**, the
+notification worker records an in-app notification.
+
+| Method | Path | Query | Responses |
+|---|---|---|---|
+| `GET` | `/notifications` | `?unread=true` (optional) | `200` `{notifications}`, newest first, up to 100 · `400` |
+| `POST` | `/notifications/{id}/read` | — | `204` (repeatable) · `404` not yours |
+
+- **Once per unbroken run.** Replacing or backfilling entries doesn't repeat
+  an award; a streak that breaks and starts over earns it again. A backfill
+  that jumps past several milestones awards only the highest.
+- **Counted as of the day the entry was logged**, with backfilled entries
+  included, just like `GET /habits/{id}/streak`.
+- **A notification is a record.** Deleting an entry later doesn't remove it;
+  deleting the habit does. It keeps the habit's name as it was when earned.
+- In-app only: no email or push.
+
+```bash
+curl http://localhost:8080/notifications?unread=true -H "Authorization: Bearer $TOKEN"
+# {"notifications":[{"id":"<id>","kind":"streak_milestone","habit_id":"<habit-id>",
+#  "habit_name":"Pushups","streak_days":3,"achieved_on":"2026-12-28",
+#  "message":"3-day streak on Pushups","read":false,"read_at":null,"created_at":"..."}]}
+
+curl -X POST http://localhost:8080/notifications/<id>/read -H "Authorization: Bearer $TOKEN"
+```
+
 ## Events
 
 Saving, replacing or deleting an entry, and deleting a habit, publish events
@@ -298,8 +330,10 @@ to the Kafka topic **`dailysync.entries`** (3 partitions):
   always arrive in order.
 - **At-least-once.** An event can occasionally be delivered twice (e.g.
   after a relay crash), so consumers skip any `event_id` they've already
-  processed. The analytics worker records processed IDs in the same
-  transaction as its update, and re-reading the whole topic changes nothing.
+  processed. Each worker records processed IDs in the same transaction as
+  its update, and re-reading the whole topic changes nothing.
+- **Two independent consumers.** The analytics and notification workers are
+  separate consumer groups: each reads every event, at its own pace.
 - **No free text.** Entry notes are never included.
 
 Message value:
@@ -330,11 +364,13 @@ docker compose exec kafka /opt/kafka/bin/kafka-console-consumer.sh \
 cmd/api/              # entry point — thin wiring only
 cmd/outbox-relay/     # publishes outbox events to Kafka (separate process)
 cmd/analytics-worker/ # consumes events into weekly summaries (separate process)
+cmd/notification-worker/ # consumes events into streak notifications (separate process)
 internal/
   auth/                # accounts, sessions, RequireAuth middleware
   lifestyle/           # categories, habits, daily entries
   goals/               # daily goals, streaks computed on read
   analytics/           # event projector (worker) + weekly summary API
+  notifications/       # streak-milestone projector (worker) + notifications API
   platform/
     db/                # Postgres connection pool
     httpjson/          # shared JSON request/response helpers

@@ -12,43 +12,55 @@ import (
 	"dailysync/internal/auth"
 	"dailysync/internal/goals"
 	"dailysync/internal/lifestyle"
+	"dailysync/internal/notifications"
 )
 
-func NewRouter(pool *pgxpool.Pool, authHandler *auth.Handler, lifestyleHandler *lifestyle.Handler, goalsHandler *goals.Handler, analyticsHandler *analytics.Handler) http.Handler {
+type Handlers struct {
+	Auth          *auth.Handler
+	Lifestyle     *lifestyle.Handler
+	Goals         *goals.Handler
+	Analytics     *analytics.Handler
+	Notifications *notifications.Handler
+}
+
+func NewRouter(pool *pgxpool.Pool, h Handlers) http.Handler {
 	mux := http.NewServeMux()
-	protected := func(h http.HandlerFunc) http.Handler {
-		return authHandler.RequireAuth(h)
+	protected := func(handle http.HandlerFunc) http.Handler {
+		return h.Auth.RequireAuth(handle)
 	}
 
 	mux.HandleFunc("GET /healthz", healthCheckHandler(pool))
 
-	mux.HandleFunc("POST /auth/register", authHandler.Register)
-	mux.HandleFunc("POST /auth/login", authHandler.Login)
-	mux.Handle("POST /auth/logout", protected(authHandler.Logout))
-	mux.Handle("GET /me", protected(authHandler.Me))
+	mux.HandleFunc("POST /auth/register", h.Auth.Register)
+	mux.HandleFunc("POST /auth/login", h.Auth.Login)
+	mux.Handle("POST /auth/logout", protected(h.Auth.Logout))
+	mux.Handle("GET /me", protected(h.Auth.Me))
 
-	mux.Handle("POST /categories", protected(lifestyleHandler.CreateCategory))
-	mux.Handle("GET /categories", protected(lifestyleHandler.ListCategories))
-	mux.Handle("PATCH /categories/{id}", protected(lifestyleHandler.RenameCategory))
-	mux.Handle("DELETE /categories/{id}", protected(lifestyleHandler.DeleteCategory))
+	mux.Handle("POST /categories", protected(h.Lifestyle.CreateCategory))
+	mux.Handle("GET /categories", protected(h.Lifestyle.ListCategories))
+	mux.Handle("PATCH /categories/{id}", protected(h.Lifestyle.RenameCategory))
+	mux.Handle("DELETE /categories/{id}", protected(h.Lifestyle.DeleteCategory))
 
-	mux.Handle("POST /habits", protected(lifestyleHandler.CreateHabit))
-	mux.Handle("GET /habits", protected(lifestyleHandler.ListHabits))
-	mux.Handle("GET /habits/{id}", protected(lifestyleHandler.GetHabit))
-	mux.Handle("PATCH /habits/{id}", protected(lifestyleHandler.UpdateHabit))
-	mux.Handle("DELETE /habits/{id}", protected(lifestyleHandler.DeleteHabit))
+	mux.Handle("POST /habits", protected(h.Lifestyle.CreateHabit))
+	mux.Handle("GET /habits", protected(h.Lifestyle.ListHabits))
+	mux.Handle("GET /habits/{id}", protected(h.Lifestyle.GetHabit))
+	mux.Handle("PATCH /habits/{id}", protected(h.Lifestyle.UpdateHabit))
+	mux.Handle("DELETE /habits/{id}", protected(h.Lifestyle.DeleteHabit))
 
-	mux.Handle("PUT /habits/{id}/entries/{date}", protected(lifestyleHandler.PutEntry))
-	mux.Handle("GET /habits/{id}/entries", protected(lifestyleHandler.ListHabitEntries))
-	mux.Handle("DELETE /habits/{id}/entries/{date}", protected(lifestyleHandler.DeleteEntry))
-	mux.Handle("GET /entries", protected(lifestyleHandler.ListDayEntries))
+	mux.Handle("PUT /habits/{id}/entries/{date}", protected(h.Lifestyle.PutEntry))
+	mux.Handle("GET /habits/{id}/entries", protected(h.Lifestyle.ListHabitEntries))
+	mux.Handle("DELETE /habits/{id}/entries/{date}", protected(h.Lifestyle.DeleteEntry))
+	mux.Handle("GET /entries", protected(h.Lifestyle.ListDayEntries))
 
-	mux.Handle("PUT /habits/{id}/goal", protected(goalsHandler.PutGoal))
-	mux.Handle("GET /habits/{id}/goal", protected(goalsHandler.GetGoal))
-	mux.Handle("DELETE /habits/{id}/goal", protected(goalsHandler.DeleteGoal))
-	mux.Handle("GET /habits/{id}/streak", protected(goalsHandler.GetStreak))
+	mux.Handle("PUT /habits/{id}/goal", protected(h.Goals.PutGoal))
+	mux.Handle("GET /habits/{id}/goal", protected(h.Goals.GetGoal))
+	mux.Handle("DELETE /habits/{id}/goal", protected(h.Goals.DeleteGoal))
+	mux.Handle("GET /habits/{id}/streak", protected(h.Goals.GetStreak))
 
-	mux.Handle("GET /habits/{id}/weekly", protected(analyticsHandler.GetWeekly))
+	mux.Handle("GET /habits/{id}/weekly", protected(h.Analytics.GetWeekly))
+
+	mux.Handle("GET /notifications", protected(h.Notifications.List))
+	mux.Handle("POST /notifications/{id}/read", protected(h.Notifications.MarkRead))
 
 	return mux
 }
