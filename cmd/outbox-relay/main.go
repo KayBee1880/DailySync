@@ -16,9 +16,8 @@ import (
 )
 
 const (
-	topicPartitions = 3
-	batchSize       = 100
-	pollInterval    = time.Second
+	batchSize    = 100
+	pollInterval = time.Second
 )
 
 func main() {
@@ -46,7 +45,7 @@ func run() error {
 	}
 	defer client.Close()
 
-	if err := kafka.EnsureTopic(startupCtx, client, lifestyle.EntriesTopic, topicPartitions); err != nil {
+	if err := kafka.EnsureTopic(startupCtx, client, lifestyle.EntriesTopic, lifestyle.EntriesTopicPartitions); err != nil {
 		return err
 	}
 

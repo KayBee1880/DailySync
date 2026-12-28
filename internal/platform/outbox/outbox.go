@@ -26,6 +26,13 @@ type Event struct {
 	CreatedAt time.Time
 }
 
+type Received struct {
+	EventID    string
+	EventType  string
+	OccurredAt time.Time
+	Data       json.RawMessage
+}
+
 type envelope struct {
 	EventID    string          `json:"event_id"`
 	EventType  string          `json:"event_type"`
@@ -73,4 +80,51 @@ func Envelope(e Event) ([]byte, error) {
 		OccurredAt: e.CreatedAt.UTC(),
 		Data:       json.RawMessage(e.Payload),
 	})
+}
+
+func ParseEnvelope(value []byte) (Received, error) {
+	var env envelope
+	if err := json.Unmarshal(value, &env); err != nil {
+		return Received{}, fmt.Errorf("outbox: decode envelope: %w", err)
+	}
+
+	switch {
+	case !isUUID(env.EventID):
+		return Received{}, fmt.Errorf("outbox: envelope event_id %q is not a UUID", env.EventID)
+	case env.EventType == "":
+		return Received{}, fmt.Errorf("outbox: envelope %s has no event_type", env.EventID)
+	case env.OccurredAt.IsZero():
+		return Received{}, fmt.Errorf("outbox: envelope %s has no occurred_at", env.EventID)
+	case len(env.Data) == 0 || string(env.Data) == "null":
+		return Received{}, fmt.Errorf("outbox: envelope %s has no data", env.EventID)
+	}
+
+	return Received{
+		EventID:    env.EventID,
+		EventType:  env.EventType,
+		OccurredAt: env.OccurredAt,
+		Data:       env.Data,
+	}, nil
+}
+
+func isUUID(s string) bool {
+	if len(s) != 36 {
+		return false
+	}
+
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		switch i {
+		case 8, 13, 18, 23:
+			if c != '-' {
+				return false
+			}
+		default:
+			if !('0' <= c && c <= '9') && !('a' <= c && c <= 'f') && !('A' <= c && c <= 'F') {
+				return false
+			}
+		}
+	}
+
+	return true
 }

@@ -126,16 +126,20 @@ func (s *store) listEntriesForDay(ctx context.Context, userID string, day time.T
 }
 
 func (s *store) deleteEntry(ctx context.Context, userID, habitID string, day time.Time) error {
-	tag, err := s.pool.Exec(ctx,
-		`DELETE FROM entries WHERE habit_id = $1 AND entry_date = $2 AND user_id = $3`,
-		habitID, day, userID,
-	)
-	if err != nil {
-		return fmt.Errorf("lifestyle: delete entry: %w", err)
-	}
-	if tag.RowsAffected() == 0 {
-		return ErrNotFound
-	}
+	return pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
+		var entryID string
+		err := tx.QueryRow(ctx,
+			`DELETE FROM entries WHERE habit_id = $1 AND entry_date = $2 AND user_id = $3 RETURNING id`,
+			habitID, day, userID,
+		).Scan(&entryID)
 
-	return nil
+		switch {
+		case errors.Is(err, pgx.ErrNoRows):
+			return ErrNotFound
+		case err != nil:
+			return fmt.Errorf("lifestyle: delete entry: %w", err)
+		}
+
+		return outbox.Enqueue(ctx, tx, entryDeletedMessage(userID, habitID, entryID, day))
+	})
 }

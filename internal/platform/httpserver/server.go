@@ -8,12 +8,13 @@ import (
 
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"dailysync/internal/analytics"
 	"dailysync/internal/auth"
 	"dailysync/internal/goals"
 	"dailysync/internal/lifestyle"
 )
 
-func NewRouter(pool *pgxpool.Pool, authHandler *auth.Handler, lifestyleHandler *lifestyle.Handler, goalsHandler *goals.Handler) http.Handler {
+func NewRouter(pool *pgxpool.Pool, authHandler *auth.Handler, lifestyleHandler *lifestyle.Handler, goalsHandler *goals.Handler, analyticsHandler *analytics.Handler) http.Handler {
 	mux := http.NewServeMux()
 	protected := func(h http.HandlerFunc) http.Handler {
 		return authHandler.RequireAuth(h)
@@ -46,6 +47,8 @@ func NewRouter(pool *pgxpool.Pool, authHandler *auth.Handler, lifestyleHandler *
 	mux.Handle("GET /habits/{id}/goal", protected(goalsHandler.GetGoal))
 	mux.Handle("DELETE /habits/{id}/goal", protected(goalsHandler.DeleteGoal))
 	mux.Handle("GET /habits/{id}/streak", protected(goalsHandler.GetStreak))
+
+	mux.Handle("GET /habits/{id}/weekly", protected(analyticsHandler.GetWeekly))
 
 	return mux
 }

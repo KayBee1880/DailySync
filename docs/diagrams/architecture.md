@@ -17,18 +17,21 @@ flowchart TB
         AuthPkg["internal/auth<br/>register, login, logout, sessions,<br/>RequireAuth middleware"]
         LifestylePkg["internal/lifestyle<br/>categories, habits, daily entries"]
         GoalsPkg["internal/goals<br/>daily goals, streaks (computed on read)"]
+        AnalyticsPkg["internal/analytics<br/>weekly summaries (read side)"]
         JSONPkg["internal/platform/httpjson<br/>JSON request/response helpers"]
         DBPkg["internal/platform/db<br/>connection pool"]
     end
 
-    PG[("PostgreSQL<br/>domain tables + outbox")]
+    PG[("PostgreSQL<br/>domain tables + outbox<br/>+ analytics tables")]
     Relay["cmd/outbox-relay<br/>(separate process)"]
     Kafka[["Kafka<br/>dailysync.entries"]]
+    Worker["cmd/analytics-worker<br/>(separate process)"]
 
     Client -->|REST/JSON + Bearer token| Router
     Router --> AuthPkg
     Router --> LifestylePkg
     Router --> GoalsPkg
+    Router --> AnalyticsPkg
     AuthPkg --> JSONPkg
     AuthPkg --> DBPkg
     LifestylePkg -.userID from request context.-> AuthPkg
@@ -37,9 +40,13 @@ flowchart TB
     GoalsPkg --> JSONPkg
     LifestylePkg --> DBPkg
     GoalsPkg --> DBPkg
+    AnalyticsPkg -->|habit ownership<br/>via a Go interface| LifestylePkg
+    AnalyticsPkg --> DBPkg
     DBPkg --> PG
     Relay -->|poll unpublished,<br/>mark sent| PG
-    Relay -->|EntryLogged,<br/>key = user_id| Kafka
+    Relay -->|entry events,<br/>key = user_id| Kafka
+    Kafka -->|consumer group| Worker
+    Worker -->|dedupe + update summaries,<br/>one transaction per event| PG
 ```
 
 Protected routes are wrapped in `auth.RequireAuth`, which resolves the Bearer
@@ -59,10 +66,20 @@ order) and marks them sent. The API never talks to Kafka, so a broker outage
 delays events but never fails a request. Delivery is at-least-once; every
 event has an `event_id` for consumers to deduplicate on.
 
-## Target — Event-Driven (Milestone 7+)
+**Analytics (Milestone 7a):** deletes now emit events too (`EntryDeleted`,
+`HabitDeleted`). `cmd/analytics-worker` consumes the topic and, for each
+event in one transaction, records its `event_id` (skipping duplicates),
+updates the day's value and rebuilds that week's summary. The API serves
+those summaries at `GET /habits/{id}/weekly`. The analytics tables have no
+foreign keys into lifestyle's; deletes reach them as events, as they would
+if analytics had its own database. The numbers are eventually consistent:
+they lag a write by about a second, and catch up if the worker was down.
 
-The outbox and relay have existed since Milestone 6. Next come the
-analytics and notification workers that consume the events. The outbox
+## Target — Event-Driven (Milestone 7b+)
+
+The outbox and relay have existed since Milestone 6, and the analytics
+worker since Milestone 7a. Next come the notification worker and, in
+Milestone 8, retries with a dead-letter topic. The outbox
 guarantees an event is published if and only if its database transaction
 actually committed, avoiding the dual-write problem of publishing directly
 from the request path.
@@ -83,7 +100,7 @@ flowchart TB
     Publisher["Outbox publisher"]
     Kafka[["Kafka<br/>EntryLogged, EntryDeleted, ..."]]
 
-    AnalyticsWorker["Analytics worker<br/>daily/weekly summaries, streaks"]
+    AnalyticsWorker["Analytics worker<br/>weekly summaries"]
     NotificationWorker["Notification worker<br/>reminders, milestones"]
     DLQ[["Dead-letter topic"]]
 

@@ -6,6 +6,8 @@ import (
 	"fmt"
 
 	"github.com/jackc/pgx/v5"
+
+	"dailysync/internal/platform/outbox"
 )
 
 const habitColumns = `id, category_id, name, metric_kind, unit, created_at, updated_at`
@@ -104,16 +106,18 @@ func (s *store) updateHabit(ctx context.Context, userID string, h Habit) (Habit,
 }
 
 func (s *store) deleteHabit(ctx context.Context, userID, habitID string) error {
-	tag, err := s.pool.Exec(ctx,
-		`DELETE FROM habits WHERE id = $1 AND user_id = $2`,
-		habitID, userID,
-	)
-	if err != nil {
-		return fmt.Errorf("lifestyle: delete habit: %w", err)
-	}
-	if tag.RowsAffected() == 0 {
-		return ErrNotFound
-	}
+	return pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
+		tag, err := tx.Exec(ctx,
+			`DELETE FROM habits WHERE id = $1 AND user_id = $2`,
+			habitID, userID,
+		)
+		if err != nil {
+			return fmt.Errorf("lifestyle: delete habit: %w", err)
+		}
+		if tag.RowsAffected() == 0 {
+			return ErrNotFound
+		}
 
-	return nil
+		return outbox.Enqueue(ctx, tx, habitDeletedMessage(userID, habitID))
+	})
 }

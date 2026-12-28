@@ -1,0 +1,204 @@
+package analytics
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/json"
+	"fmt"
+	"os"
+	"testing"
+	"time"
+
+	"github.com/jackc/pgx/v5/pgxpool"
+
+	"dailysync/internal/lifestyle"
+	"dailysync/internal/platform/db"
+	"dailysync/internal/platform/outbox"
+)
+
+type dbFixture struct {
+	t        *testing.T
+	pool     *pgxpool.Pool
+	p        *Projector
+	userID   string
+	habitID  string
+	eventIDs []string
+}
+
+func newDBFixture(t *testing.T) *dbFixture {
+	t.Helper()
+
+	url := os.Getenv("DAILYSYNC_TEST_DATABASE_URL")
+	if url == "" {
+		t.Skip("set DAILYSYNC_TEST_DATABASE_URL to run the database tests")
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	pool, err := db.NewPool(ctx, url)
+	if err != nil {
+		t.Fatalf("connect: %v", err)
+	}
+
+	f := &dbFixture{t: t, pool: pool, p: NewProjector(pool), userID: newUUID(t), habitID: newUUID(t)}
+	t.Cleanup(func() {
+		ctx := context.Background()
+		pool.Exec(ctx, `DELETE FROM analytics_daily_values WHERE habit_id = $1`, f.habitID)
+		pool.Exec(ctx, `DELETE FROM analytics_weekly_summaries WHERE habit_id = $1`, f.habitID)
+		pool.Exec(ctx, `DELETE FROM processed_events WHERE consumer = $1 AND event_id::text = ANY($2)`, consumerName, f.eventIDs)
+		pool.Close()
+	})
+
+	return f
+}
+
+func newUUID(t *testing.T) string {
+	t.Helper()
+
+	var b [16]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		t.Fatalf("random: %v", err)
+	}
+	b[6] = b[6]&0x0f | 0x40
+	b[8] = b[8]&0x3f | 0x80
+
+	return fmt.Sprintf("%x-%x-%x-%x-%x", b[0:4], b[4:6], b[6:8], b[8:10], b[10:16])
+}
+
+func (f *dbFixture) event(eventType string, data any) []byte {
+	f.t.Helper()
+
+	payload, err := json.Marshal(data)
+	if err != nil {
+		f.t.Fatalf("marshal: %v", err)
+	}
+
+	id := newUUID(f.t)
+	f.eventIDs = append(f.eventIDs, id)
+
+	value, err := outbox.Envelope(outbox.Event{EventID: id, EventType: eventType, Payload: payload, CreatedAt: time.Now()})
+	if err != nil {
+		f.t.Fatalf("envelope: %v", err)
+	}
+
+	return value
+}
+
+func (f *dbFixture) logged(day, value string) []byte {
+	return f.event(lifestyle.EventEntryLogged, lifestyle.EntryLogged{
+		UserID: f.userID, HabitID: f.habitID, EntryID: newUUID(f.t), MetricKind: lifestyle.MetricCount,
+		Date: day, Value: json.Number(value), Created: true,
+	})
+}
+
+func (f *dbFixture) deleted(day string) []byte {
+	return f.event(lifestyle.EventEntryDeleted, lifestyle.EntryDeleted{
+		UserID: f.userID, HabitID: f.habitID, EntryID: newUUID(f.t), Date: day,
+	})
+}
+
+func (f *dbFixture) handle(value []byte) {
+	f.t.Helper()
+
+	if err := f.p.Handle(context.Background(), value); err != nil {
+		f.t.Fatalf("Handle: %v", err)
+	}
+}
+
+func (f *dbFixture) weeks(from, to string) []Week {
+	f.t.Helper()
+
+	weeks, err := (&store{pool: f.pool}).listWeeks(context.Background(), f.userID, f.habitID, date(f.t, from), date(f.t, to))
+	if err != nil {
+		f.t.Fatalf("listWeeks: %v", err)
+	}
+
+	return weeks
+}
+
+func (f *dbFixture) assertWeek(w Week, start string, days int, total, average string) {
+	f.t.Helper()
+
+	got := fmt.Sprintf("%s days=%d total=%s average=%s", w.Start.Format(dateLayout), w.DaysLogged, w.Total, *w.Average)
+	want := fmt.Sprintf("%s days=%d total=%s average=%s", start, days, total, average)
+	if got != want {
+		f.t.Fatalf("week = %s; want %s", got, want)
+	}
+}
+
+func TestProjectorAppliesEachEventOnce(t *testing.T) {
+	f := newDBFixture(t)
+
+	first := f.logged("2026-12-21", "20")
+	f.handle(first)
+	f.handle(f.logged("2026-12-21", "30"))
+	f.handle(first)
+
+	weeks := f.weeks("2026-12-21", "2026-12-21")
+	if len(weeks) != 1 {
+		t.Fatalf("got %d weeks; want 1", len(weeks))
+	}
+	f.assertWeek(weeks[0], "2026-12-21", 1, "30.00", "30.00")
+}
+
+func TestProjectorKeepsWeeklySummariesInStep(t *testing.T) {
+	f := newDBFixture(t)
+
+	f.handle(f.logged("2026-12-21", "30"))
+	f.handle(f.logged("2026-12-22", "10"))
+	f.handle(f.logged("2026-12-23", "12"))
+	f.handle(f.logged("2026-12-28", "5"))
+
+	weeks := f.weeks("2026-12-21", "2026-12-28")
+	if len(weeks) != 2 {
+		t.Fatalf("got %d weeks; want 2", len(weeks))
+	}
+	f.assertWeek(weeks[0], "2026-12-21", 3, "52.00", "17.33")
+	f.assertWeek(weeks[1], "2026-12-28", 1, "5.00", "5.00")
+
+	f.handle(f.logged("2026-12-23", "0"))
+	f.assertWeek(f.weeks("2026-12-21", "2026-12-21")[0], "2026-12-21", 3, "40.00", "13.33")
+
+	f.handle(f.deleted("2026-12-23"))
+	f.assertWeek(f.weeks("2026-12-21", "2026-12-21")[0], "2026-12-21", 2, "40.00", "20.00")
+
+	f.handle(f.deleted("2026-12-28"))
+	if weeks := f.weeks("2026-12-28", "2026-12-28"); len(weeks) != 0 {
+		t.Fatalf("week of 2026-12-28 still has a summary after its only entry was deleted: %+v", weeks)
+	}
+}
+
+func TestProjectorRemovesADeletedHabit(t *testing.T) {
+	f := newDBFixture(t)
+
+	f.handle(f.logged("2026-12-21", "3"))
+	f.handle(f.logged("2026-12-29", "4"))
+	f.handle(f.event(lifestyle.EventHabitDeleted, lifestyle.HabitDeleted{UserID: f.userID, HabitID: f.habitID}))
+
+	if weeks := f.weeks("2026-12-21", "2026-12-28"); len(weeks) != 0 {
+		t.Fatalf("deleted habit still has %d weekly summaries", len(weeks))
+	}
+
+	var days int
+	if err := f.pool.QueryRow(context.Background(),
+		`SELECT count(*) FROM analytics_daily_values WHERE habit_id = $1`, f.habitID,
+	).Scan(&days); err != nil {
+		t.Fatalf("count: %v", err)
+	}
+	if days != 0 {
+		t.Fatalf("deleted habit still has %d daily values", days)
+	}
+}
+
+func TestProjectorSkipsEventsTheDatabaseRejects(t *testing.T) {
+	f := newDBFixture(t)
+
+	bad := f.event(lifestyle.EventEntryLogged, lifestyle.EntryLogged{
+		UserID: f.userID, HabitID: "not-a-uuid", Date: "2026-12-21", Value: "1",
+	})
+
+	if err := f.p.Handle(context.Background(), bad); err != nil {
+		t.Fatalf("Handle: %v; a permanently bad event must be skipped, not retried forever", err)
+	}
+}

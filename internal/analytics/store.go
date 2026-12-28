@@ -1,0 +1,110 @@
+package analytics
+
+import (
+	"context"
+	"fmt"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
+)
+
+type store struct {
+	pool *pgxpool.Pool
+}
+
+func (s *store) listWeeks(ctx context.Context, userID, habitID string, first, last time.Time) ([]Week, error) {
+	rows, err := s.pool.Query(ctx,
+		`SELECT week_start, days_logged, total::text, round(total / days_logged, 2)::text
+		 FROM analytics_weekly_summaries
+		 WHERE user_id = $1 AND habit_id = $2 AND week_start BETWEEN $3 AND $4
+		 ORDER BY week_start`,
+		userID, habitID, first, last,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("analytics: select weeks: %w", err)
+	}
+
+	weeks, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (Week, error) {
+		var w Week
+		var average string
+		err := row.Scan(&w.Start, &w.DaysLogged, &w.Total, &average)
+		w.Average = &average
+		return w, err
+	})
+	if err != nil {
+		return nil, fmt.Errorf("analytics: scan weeks: %w", err)
+	}
+
+	return weeks, nil
+}
+
+func markProcessed(ctx context.Context, tx pgx.Tx, consumer, eventID string) (bool, error) {
+	tag, err := tx.Exec(ctx,
+		`INSERT INTO processed_events (consumer, event_id) VALUES ($1, $2) ON CONFLICT DO NOTHING`,
+		consumer, eventID,
+	)
+	if err != nil {
+		return false, fmt.Errorf("record processed event: %w", err)
+	}
+
+	return tag.RowsAffected() == 1, nil
+}
+
+func upsertDay(ctx context.Context, tx pgx.Tx, c change) error {
+	if _, err := tx.Exec(ctx,
+		`INSERT INTO analytics_daily_values (habit_id, entry_date, user_id, value)
+		 VALUES ($1, $2, $3, $4)
+		 ON CONFLICT (habit_id, entry_date) DO UPDATE
+		 SET value = EXCLUDED.value, updated_at = now()`,
+		c.habitID, c.day, c.userID, c.value,
+	); err != nil {
+		return fmt.Errorf("upsert daily value: %w", err)
+	}
+
+	return refreshWeek(ctx, tx, c.habitID, weekStart(c.day))
+}
+
+func deleteDay(ctx context.Context, tx pgx.Tx, c change) error {
+	if _, err := tx.Exec(ctx,
+		`DELETE FROM analytics_daily_values WHERE habit_id = $1 AND entry_date = $2`,
+		c.habitID, c.day,
+	); err != nil {
+		return fmt.Errorf("delete daily value: %w", err)
+	}
+
+	return refreshWeek(ctx, tx, c.habitID, weekStart(c.day))
+}
+
+func deleteHabit(ctx context.Context, tx pgx.Tx, c change) error {
+	if _, err := tx.Exec(ctx, `DELETE FROM analytics_daily_values WHERE habit_id = $1`, c.habitID); err != nil {
+		return fmt.Errorf("delete habit daily values: %w", err)
+	}
+	if _, err := tx.Exec(ctx, `DELETE FROM analytics_weekly_summaries WHERE habit_id = $1`, c.habitID); err != nil {
+		return fmt.Errorf("delete habit weekly summaries: %w", err)
+	}
+
+	return nil
+}
+
+func refreshWeek(ctx context.Context, tx pgx.Tx, habitID string, start time.Time) error {
+	if _, err := tx.Exec(ctx,
+		`DELETE FROM analytics_weekly_summaries WHERE habit_id = $1 AND week_start = $2`,
+		habitID, start,
+	); err != nil {
+		return fmt.Errorf("clear weekly summary: %w", err)
+	}
+
+	if _, err := tx.Exec(ctx,
+		`INSERT INTO analytics_weekly_summaries (habit_id, week_start, user_id, days_logged, total)
+		 SELECT habit_id, $2, user_id, count(*), sum(value)
+		 FROM analytics_daily_values
+		 WHERE habit_id = $1 AND entry_date BETWEEN $2 AND $3
+		 GROUP BY habit_id, user_id`,
+		habitID, start, start.AddDate(0, 0, 6),
+	); err != nil {
+		return fmt.Errorf("rebuild weekly summary: %w", err)
+	}
+
+	return nil
+}
