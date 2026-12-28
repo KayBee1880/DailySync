@@ -79,3 +79,56 @@ func TestEnvelopeRejectsInvalidPayload(t *testing.T) {
 		t.Fatal("Envelope accepted an invalid payload; want an error")
 	}
 }
+
+func TestParseEnvelopeRoundTrip(t *testing.T) {
+	e := Event{
+		EventID:   "f88c11ee-7c7d-4d02-8e31-abf949e74d53",
+		EventType: "EntryLogged",
+		Payload:   []byte(`{"value":20}`),
+		CreatedAt: time.Date(2026, time.December, 27, 19, 33, 29, 0, time.UTC),
+	}
+
+	value, err := Envelope(e)
+	if err != nil {
+		t.Fatalf("Envelope: %v", err)
+	}
+
+	got, err := ParseEnvelope(value)
+	if err != nil {
+		t.Fatalf("ParseEnvelope: %v", err)
+	}
+	if got.EventID != e.EventID || got.EventType != e.EventType || !got.OccurredAt.Equal(e.CreatedAt) {
+		t.Errorf("got %+v; want the fields Envelope wrote", got)
+	}
+	if string(got.Data) != `{"value":20}` {
+		t.Errorf("data = %s; want the payload unchanged", got.Data)
+	}
+}
+
+func TestParseEnvelopeIgnoresUnknownFields(t *testing.T) {
+	value := []byte(`{"event_id":"f88c11ee-7c7d-4d02-8e31-abf949e74d53","event_type":"X",` +
+		`"occurred_at":"2026-12-27T19:33:29Z","data":{},"schema_version":2}`)
+
+	if _, err := ParseEnvelope(value); err != nil {
+		t.Fatalf("ParseEnvelope: %v; a field added later must not break older consumers", err)
+	}
+}
+
+func TestParseEnvelopeRejectsIncompleteEnvelopes(t *testing.T) {
+	cases := map[string]string{
+		"not json":      `not json`,
+		"bad event id":  `{"event_id":"42","event_type":"X","occurred_at":"2026-12-27T19:33:29Z","data":{}}`,
+		"no event type": `{"event_id":"f88c11ee-7c7d-4d02-8e31-abf949e74d53","occurred_at":"2026-12-27T19:33:29Z","data":{}}`,
+		"no time":       `{"event_id":"f88c11ee-7c7d-4d02-8e31-abf949e74d53","event_type":"X","data":{}}`,
+		"no data":       `{"event_id":"f88c11ee-7c7d-4d02-8e31-abf949e74d53","event_type":"X","occurred_at":"2026-12-27T19:33:29Z"}`,
+		"null data":     `{"event_id":"f88c11ee-7c7d-4d02-8e31-abf949e74d53","event_type":"X","occurred_at":"2026-12-27T19:33:29Z","data":null}`,
+	}
+
+	for name, value := range cases {
+		t.Run(name, func(t *testing.T) {
+			if _, err := ParseEnvelope([]byte(value)); err == nil {
+				t.Fatal("ParseEnvelope succeeded; want an error")
+			}
+		})
+	}
+}
