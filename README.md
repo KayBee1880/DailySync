@@ -28,9 +28,8 @@ reviewable milestones, each with its reasoning documented before the code:
   scaling, an async workflow, or fault isolation. No microservices for their
   own sake.
 - **Event-driven where it earns its complexity.** Kafka and the
-  [transactional outbox pattern](docs/adr/) arrive in the milestone where a
-  real consumer (the analytics worker) needs them — not before, and not as
-  a resume-driven default.
+  transactional outbox arrived in Milestone 6, right before the first real
+  consumer (the analytics worker), not up front as a resume-driven default.
 - **Decisions are recorded, not just made.** Every non-trivial technical
   choice — and what was rejected instead, and why — is logged as it happens.
   See [Architecture Decision Records](docs/adr/).
@@ -39,14 +38,16 @@ reviewable milestones, each with its reasoning documented before the code:
 
 ## Architecture
 
-Single Go service (`cmd/api`) with internal packages split by domain,
-sharing one Postgres database today; Kafka-based async processing arrives
-once there's a consumer that needs it.
+A Go API service (`cmd/api`) with internal packages split by domain, one
+Postgres database, and a separate outbox relay (`cmd/outbox-relay`) that
+publishes events to Kafka. The API never talks to Kafka directly.
 
 ```mermaid
 flowchart LR
     Client["Client app"] -->|REST/JSON| API["Go API service<br/>(auth · lifestyle · goals)"]
-    API --> PG[("PostgreSQL")]
+    API -->|data + outbox rows,<br/>one transaction| PG[("PostgreSQL")]
+    Relay["Outbox relay"] -->|poll, mark sent| PG
+    Relay -->|events| Kafka[["Kafka"]]
 ```
 
 Full current-state and target-state diagrams: [docs/diagrams/architecture.md](docs/diagrams/architecture.md).
@@ -59,8 +60,9 @@ Full current-state and target-state diagrams: [docs/diagrams/architecture.md](do
 | Database | PostgreSQL (via [pgx](https://github.com/jackc/pgx)) | Strong consistency for user-owned records; native driver over `database/sql` since there's no plan to swap databases |
 | Migrations | [golang-migrate](https://github.com/golang-migrate/migrate) | Plain paired up/down SQL files, applied explicitly rather than on app startup |
 | Auth | Argon2id + opaque session tokens | Memory-hard password hashing; DB-backed sessions (stored hashed) so logout revokes immediately, with no signing keys to manage |
-| Local dev | Docker Compose | One-command Postgres for local development |
-| *Planned* | Kafka, Prometheus, Grafana | Async event processing and observability — introduced in later milestones, not up front |
+| Events | Kafka (KRaft) via [franz-go](https://github.com/twmb/franz-go), transactional outbox | Events are written in the same transaction as the data, so the database and the event stream can't disagree; pure-Go client with an idempotent producer |
+| Local dev | Docker Compose | Postgres and a single-node Kafka, one command |
+| *Planned* | Prometheus, Grafana | Observability, introduced in a later milestone |
 
 ## Roadmap
 
@@ -69,8 +71,8 @@ Full current-state and target-state diagrams: [docs/diagrams/architecture.md](do
 - [x] **3. Auth + user isolation**
 - [x] **4. Core entry workflow (categories → habits → entries)**
 - [x] **5. Goals + streak calculation**
-- [ ] 6. Kafka + transactional outbox *(next)*
-- [ ] 7. Analytics + notification consumers
+- [x] **6. Kafka + transactional outbox**
+- [ ] 7. Analytics + notification consumers *(next)*
 - [ ] 8. Retry handling, idempotency, dead-letter queues
 - [ ] 9. Dashboards + derived summaries
 - [ ] 10. Observability, benchmarking, failure testing, deployment automation
@@ -84,13 +86,20 @@ Requires Go, Docker, and the
 go install -tags 'postgres' github.com/golang-migrate/migrate/v4/cmd/migrate@latest
 ```
 
-Start Postgres, apply the schema, run the API:
+Start Postgres and Kafka, apply the schema, then run the API and the outbox
+relay (each in its own terminal):
 
 ```bash
-docker compose up -d postgres
+docker compose up -d
 migrate -path migrations -database "postgres://dailysync:dailysync@localhost:5433/dailysync?sslmode=disable" up
 go run ./cmd/api
+go run ./cmd/outbox-relay
 ```
+
+Wait for `docker compose ps` to show Kafka as `(healthy)` before starting the
+relay. The API works without Kafka or the relay: events wait in the outbox
+until they can be published. For the API alone, `docker compose up -d
+postgres` is enough.
 
 ```bash
 curl http://localhost:8080/healthz
@@ -100,7 +109,8 @@ curl http://localhost:8080/healthz
 Postgres is published on host port **5433** (not the default 5432) so it
 can run alongside other local Postgres instances.
 
-Config comes from environment variables (`DATABASE_URL`, `PORT`) — see
+Config comes from environment variables (`DATABASE_URL`, `PORT`,
+`KAFKA_BROKERS`) — see
 [.env.example](.env.example); the defaults already match the Compose
 Postgres service, so no `.env` file is required for local dev.
 
@@ -236,10 +246,49 @@ curl "http://localhost:8080/habits/<habit-id>/streak?today=2026-12-27" \
 #  "goal":{"comparison":"at_least","target":8}}
 ```
 
+## Events
+
+Every saved entry (new or replaced) publishes an **`EntryLogged`** event to
+the Kafka topic **`dailysync.entries`** (3 partitions).
+
+- **Written atomically with the data.** The event row is inserted into an
+  `outbox` table in the same transaction as the entry, so an event exists
+  if and only if the entry was saved. `cmd/outbox-relay` publishes waiting
+  events and marks them sent.
+- **Ordered per user.** The message key is the user ID, so one user's events
+  always arrive in order.
+- **At-least-once.** An event can occasionally be delivered twice (e.g.
+  after a relay crash), so consumers should skip any `event_id` they've
+  already processed.
+- **No free text.** Entry notes are never included.
+
+Message value:
+
+```json
+{
+  "event_id": "f88c11ee-7c7d-4d02-8e31-abf949e74d53",
+  "event_type": "EntryLogged",
+  "occurred_at": "2026-12-27T19:33:29.047883Z",
+  "data": {
+    "user_id": "<user-id>", "habit_id": "<habit-id>", "entry_id": "<entry-id>",
+    "metric_kind": "count", "date": "2026-12-27", "value": 20, "created": true
+  }
+}
+```
+
+`event_id` and `event_type` are also sent as Kafka headers. To watch events
+locally:
+
+```bash
+docker compose exec kafka /opt/kafka/bin/kafka-console-consumer.sh \
+  --bootstrap-server localhost:9092 --topic dailysync.entries --from-beginning
+```
+
 ## Project structure
 
 ```
 cmd/api/              # entry point — thin wiring only
+cmd/outbox-relay/     # publishes outbox events to Kafka (separate process)
 internal/
   auth/                # accounts, sessions, RequireAuth middleware
   lifestyle/           # categories, habits, daily entries
@@ -248,6 +297,8 @@ internal/
     db/                # Postgres connection pool
     httpjson/          # shared JSON request/response helpers
     httpserver/        # route table, health check
+    outbox/            # transactional outbox: enqueue + relay loop
+    kafka/             # Kafka client, topic setup, outbox publisher
 migrations/            # SQL schema migrations (golang-migrate)
 docs/
   adr/                 # Architecture Decision Records
