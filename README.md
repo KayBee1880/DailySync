@@ -39,15 +39,18 @@ reviewable milestones, each with its reasoning documented before the code:
 ## Architecture
 
 A Go API service (`cmd/api`) with internal packages split by domain, one
-Postgres database, and a separate outbox relay (`cmd/outbox-relay`) that
-publishes events to Kafka. The API never talks to Kafka directly.
+Postgres database, a separate outbox relay (`cmd/outbox-relay`) that
+publishes events to Kafka, and an analytics worker (`cmd/analytics-worker`)
+that consumes them. The API never talks to Kafka directly.
 
 ```mermaid
 flowchart LR
-    Client["Client app"] -->|REST/JSON| API["Go API service<br/>(auth · lifestyle · goals)"]
+    Client["Client app"] -->|REST/JSON| API["Go API service<br/>(auth · lifestyle · goals · analytics)"]
     API -->|data + outbox rows,<br/>one transaction| PG[("PostgreSQL")]
     Relay["Outbox relay"] -->|poll, mark sent| PG
     Relay -->|events| Kafka[["Kafka"]]
+    Kafka -->|events| Worker["Analytics worker"]
+    Worker -->|weekly summaries| PG
 ```
 
 Full current-state and target-state diagrams: [docs/diagrams/architecture.md](docs/diagrams/architecture.md).
@@ -72,7 +75,7 @@ Full current-state and target-state diagrams: [docs/diagrams/architecture.md](do
 - [x] **4. Core entry workflow (categories → habits → entries)**
 - [x] **5. Goals + streak calculation**
 - [x] **6. Kafka + transactional outbox**
-- [ ] 7. Analytics + notification consumers *(next)*
+- [ ] 7. Analytics + notification consumers *(in progress: analytics worker done, notifications next)*
 - [ ] 8. Retry handling, idempotency, dead-letter queues
 - [ ] 9. Dashboards + derived summaries
 - [ ] 10. Observability, benchmarking, failure testing, deployment automation
@@ -86,20 +89,26 @@ Requires Go, Docker, and the
 go install -tags 'postgres' github.com/golang-migrate/migrate/v4/cmd/migrate@latest
 ```
 
-Start Postgres and Kafka, apply the schema, then run the API and the outbox
-relay (each in its own terminal):
+Start Postgres and Kafka, apply the schema, then run the API, the outbox
+relay and the analytics worker (each in its own terminal):
 
 ```bash
 docker compose up -d
 migrate -path migrations -database "postgres://dailysync:dailysync@localhost:5433/dailysync?sslmode=disable" up
 go run ./cmd/api
 go run ./cmd/outbox-relay
+go run ./cmd/analytics-worker
 ```
 
 Wait for `docker compose ps` to show Kafka as `(healthy)` before starting the
-relay. The API works without Kafka or the relay: events wait in the outbox
-until they can be published. For the API alone, `docker compose up -d
+relay and the worker. The API works without Kafka, the relay or the worker:
+events wait in the outbox until they can be published, and weekly summaries
+catch up when the worker returns. For the API alone, `docker compose up -d
 postgres` is enough.
+
+Tests: `go test ./...` needs nothing running. The analytics database tests
+are skipped unless `DAILYSYNC_TEST_DATABASE_URL` points at a migrated
+Postgres (the dev database is fine; they use random IDs and clean up).
 
 ```bash
 curl http://localhost:8080/healthz
@@ -246,10 +255,40 @@ curl "http://localhost:8080/habits/<habit-id>/streak?today=2026-12-27" \
 #  "goal":{"comparison":"at_least","target":8}}
 ```
 
+### Weekly summaries
+
+Built by the analytics worker from events, so they lag a write by about a
+second.
+
+| Method | Path | Query | Responses |
+|---|---|---|---|
+| `GET` | `/habits/{id}/weekly` | `?from=YYYY-MM-DD&to=YYYY-MM-DD` (both required) | `200` `{from, to, weeks}` · `400` · `404` |
+
+- **Weeks run Monday to Sunday.** `from` and `to` move back to their week's
+  Monday, and the response's `to` is the last week's Sunday. At most 53 weeks.
+- **Every week in the range is listed**, with `days_logged: 0`, `total: 0`
+  and `average: null` when nothing was logged.
+- `average` is `total / days_logged`, rounded to 2 decimals.
+- Entries logged before events existed (Milestone 6) aren't counted.
+
+```bash
+curl "http://localhost:8080/habits/<habit-id>/weekly?from=2026-12-14&to=2026-12-27" \
+  -H "Authorization: Bearer $TOKEN"
+# {"habit_id":"<habit-id>","from":"2026-12-14","to":"2026-12-27","weeks":[
+#  {"week_start":"2026-12-14","days_logged":3,"total":32,"average":10.67},
+#  {"week_start":"2026-12-21","days_logged":0,"total":0,"average":null}]}
+```
+
 ## Events
 
-Every saved entry (new or replaced) publishes an **`EntryLogged`** event to
-the Kafka topic **`dailysync.entries`** (3 partitions).
+Saving, replacing or deleting an entry, and deleting a habit, publish events
+to the Kafka topic **`dailysync.entries`** (3 partitions):
+
+| Event | When | `data` fields |
+|---|---|---|
+| `EntryLogged` | an entry is saved (new or replaced) | `user_id`, `habit_id`, `entry_id`, `metric_kind`, `date`, `value`, `created` |
+| `EntryDeleted` | an entry is deleted | `user_id`, `habit_id`, `entry_id`, `date` |
+| `HabitDeleted` | a habit is deleted (its entries go with it) | `user_id`, `habit_id` |
 
 - **Written atomically with the data.** The event row is inserted into an
   `outbox` table in the same transaction as the entry, so an event exists
@@ -258,8 +297,9 @@ the Kafka topic **`dailysync.entries`** (3 partitions).
 - **Ordered per user.** The message key is the user ID, so one user's events
   always arrive in order.
 - **At-least-once.** An event can occasionally be delivered twice (e.g.
-  after a relay crash), so consumers should skip any `event_id` they've
-  already processed.
+  after a relay crash), so consumers skip any `event_id` they've already
+  processed. The analytics worker records processed IDs in the same
+  transaction as its update, and re-reading the whole topic changes nothing.
 - **No free text.** Entry notes are never included.
 
 Message value:
@@ -289,16 +329,18 @@ docker compose exec kafka /opt/kafka/bin/kafka-console-consumer.sh \
 ```
 cmd/api/              # entry point — thin wiring only
 cmd/outbox-relay/     # publishes outbox events to Kafka (separate process)
+cmd/analytics-worker/ # consumes events into weekly summaries (separate process)
 internal/
   auth/                # accounts, sessions, RequireAuth middleware
   lifestyle/           # categories, habits, daily entries
   goals/               # daily goals, streaks computed on read
+  analytics/           # event projector (worker) + weekly summary API
   platform/
     db/                # Postgres connection pool
     httpjson/          # shared JSON request/response helpers
     httpserver/        # route table, health check
     outbox/            # transactional outbox: enqueue + relay loop
-    kafka/             # Kafka client, topic setup, outbox publisher
+    kafka/             # Kafka client, topic setup, publisher, consumer loop
 migrations/            # SQL schema migrations (golang-migrate)
 docs/
   adr/                 # Architecture Decision Records
