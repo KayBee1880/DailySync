@@ -25,6 +25,13 @@ func (s *Service) GetStreak(ctx context.Context, userID, habitID, today string) 
 		return Streak{}, err
 	}
 
+	return s.StreakOn(ctx, userID, habitID, day)
+}
+
+func (s *Service) StreakOn(ctx context.Context, userID, habitID string, day time.Time) (Streak, error) {
+	y, m, d := day.Date()
+	day = time.Date(y, m, d, 0, 0, 0, 0, time.UTC)
+
 	habit, err := s.ownedHabit(ctx, userID, habitID)
 	if err != nil {
 		return Streak{}, err

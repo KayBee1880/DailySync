@@ -128,3 +128,14 @@ func TestGetStreakValidatesBeforeLookups(t *testing.T) {
 	_, err = svc.GetStreak(context.Background(), someUserID, someHabitID, "2026-12-27")
 	assertErrKind(t, err, ErrNotFound)
 }
+
+func TestStreakOnHasNoTodayWindow(t *testing.T) {
+	habits := &fakeHabits{err: lifestyle.ErrNotFound}
+	svc := &Service{habits: habits, now: fixedClock("2026-12-27T12:00:00Z")}
+
+	_, err := svc.StreakOn(context.Background(), someUserID, someHabitID, testToday.AddDate(-3, 0, 0))
+	assertErrKind(t, err, ErrNotFound)
+	if habits.getCalls != 1 {
+		t.Fatalf("GetHabit called %d times; a date years from now must still be looked up, not rejected", habits.getCalls)
+	}
+}
