@@ -16,8 +16,6 @@ import (
 	"dailysync/internal/platform/kafka"
 )
 
-const consumerGroup = "dailysync-notifications"
-
 func main() {
 	if err := run(); err != nil {
 		log.Fatal(err)
@@ -37,13 +35,23 @@ func run() error {
 	}
 	defer pool.Close()
 
-	consumer, err := kafka.NewConsumer(brokers, "dailysync-notification-worker", consumerGroup, lifestyle.EntriesTopic)
+	consumer, err := kafka.NewConsumer(kafka.ConsumerConfig{
+		Brokers:         brokers,
+		ClientID:        "dailysync-notification-worker",
+		Group:           notifications.ConsumerGroup,
+		Topic:           lifestyle.EntriesTopic,
+		DeadLetterTopic: notifications.DeadLetterTopic,
+		Health:          pool.Ping,
+	})
 	if err != nil {
 		return err
 	}
 	defer consumer.Close()
 
 	if err := consumer.EnsureTopic(startupCtx, lifestyle.EntriesTopic, lifestyle.EntriesTopicPartitions); err != nil {
+		return err
+	}
+	if err := consumer.EnsureTopic(startupCtx, notifications.DeadLetterTopic, kafka.DeadLetterPartitions); err != nil {
 		return err
 	}
 
@@ -53,7 +61,7 @@ func run() error {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	log.Printf("notification worker started: group %s, topic %s, brokers %v", consumerGroup, lifestyle.EntriesTopic, brokers)
+	log.Printf("notification worker started: group %s, topic %s, dead letters %s, brokers %v", notifications.ConsumerGroup, lifestyle.EntriesTopic, notifications.DeadLetterTopic, brokers)
 	err = consumer.Run(ctx, projector.Handle)
 	log.Println("notification worker stopped")
 	return err

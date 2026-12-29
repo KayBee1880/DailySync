@@ -1,14 +1,17 @@
 package analytics
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"testing"
+	"time"
 
 	"github.com/jackc/pgx/v5/pgconn"
 
 	"dailysync/internal/lifestyle"
+	"dailysync/internal/platform/failure"
 	"dailysync/internal/platform/outbox"
 )
 
@@ -107,5 +110,40 @@ func TestIsPermanent(t *testing.T) {
 		if got := isPermanent(tc.err); got != tc.want {
 			t.Errorf("%s: isPermanent = %v; want %v", tc.name, got, tc.want)
 		}
+	}
+}
+
+func envelope(t *testing.T, eventType, payload string) []byte {
+	t.Helper()
+
+	value, err := outbox.Envelope(outbox.Event{
+		EventID: "f88c11ee-7c7d-4d02-8e31-abf949e74d53", EventType: eventType, Payload: []byte(payload), CreatedAt: time.Now(),
+	})
+	if err != nil {
+		t.Fatalf("envelope: %v", err)
+	}
+
+	return value
+}
+
+func TestHandleReportsBadEventsAsPermanent(t *testing.T) {
+	cases := map[string][]byte{
+		"unreadable": []byte("not json"),
+		"bad data":   envelope(t, lifestyle.EventEntryLogged, `{"user_id":"`+someUserID+`","habit_id":"`+someHabitID+`","date":"23/12/2026","value":"1"}`),
+	}
+
+	for name, value := range cases {
+		t.Run(name, func(t *testing.T) {
+			err := NewProjector(nil).Handle(context.Background(), value)
+			if !failure.IsPermanent(err) {
+				t.Fatalf("Handle = %v; want a permanent error so the event is dead-lettered without retries", err)
+			}
+		})
+	}
+}
+
+func TestHandleIgnoresEventTypesAnalyticsDoesNotUse(t *testing.T) {
+	if err := NewProjector(nil).Handle(context.Background(), envelope(t, "GoalChanged", `{}`)); err != nil {
+		t.Fatalf("Handle = %v; want nil for an event analytics doesn't use", err)
 	}
 }

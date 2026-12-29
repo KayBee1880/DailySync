@@ -15,10 +15,14 @@ import (
 
 	"dailysync/internal/goals"
 	"dailysync/internal/lifestyle"
+	"dailysync/internal/platform/failure"
 	"dailysync/internal/platform/outbox"
 )
 
 const (
+	ConsumerGroup   = "dailysync-notifications"
+	DeadLetterTopic = "dailysync.notifications.dlq"
+
 	consumerName = "notifications"
 	dateLayout   = "2006-01-02"
 )
@@ -59,14 +63,12 @@ func NewProjector(pool *pgxpool.Pool, streaks StreakSource, habits HabitSource) 
 func (p *Projector) Handle(ctx context.Context, value []byte) error {
 	ev, err := outbox.ParseEnvelope(value)
 	if err != nil {
-		log.Printf("notifications: skipping unreadable event: %v", err)
-		return nil
+		return failure.Permanent(fmt.Errorf("notifications: unreadable event: %w", err))
 	}
 
 	e, err := eventFor(ev)
 	if err != nil {
-		log.Printf("notifications: skipping %s %s: %v", ev.EventType, ev.EventID, err)
-		return nil
+		return failure.Permanent(fmt.Errorf("notifications: %s %s: %w", ev.EventType, ev.EventID, err))
 	}
 	if e == nil {
 		return nil
@@ -103,8 +105,7 @@ func (p *Projector) Handle(ctx context.Context, value []byte) error {
 
 	switch {
 	case isPermanent(err):
-		log.Printf("notifications: skipping %s %s, rejected by the database: %v", ev.EventType, ev.EventID, err)
-		return nil
+		return failure.Permanent(fmt.Errorf("notifications: %s %s, rejected by the database: %w", ev.EventType, ev.EventID, err))
 	case err != nil:
 		return fmt.Errorf("notifications: %s %s: %w", ev.EventType, ev.EventID, err)
 	}

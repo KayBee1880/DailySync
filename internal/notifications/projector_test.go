@@ -1,11 +1,13 @@
 package notifications
 
 import (
+	"context"
 	"encoding/json"
 	"testing"
 	"time"
 
 	"dailysync/internal/lifestyle"
+	"dailysync/internal/platform/failure"
 	"dailysync/internal/platform/outbox"
 )
 
@@ -65,5 +67,41 @@ func TestEventForRejectsBadData(t *testing.T) {
 				t.Fatal("eventFor succeeded; want an error")
 			}
 		})
+	}
+}
+
+func envelope(t *testing.T, eventType, payload string) []byte {
+	t.Helper()
+
+	value, err := outbox.Envelope(outbox.Event{
+		EventID: "f88c11ee-7c7d-4d02-8e31-abf949e74d53", EventType: eventType, Payload: []byte(payload), CreatedAt: time.Now(),
+	})
+	if err != nil {
+		t.Fatalf("envelope: %v", err)
+	}
+
+	return value
+}
+
+func TestHandleReportsBadEventsAsPermanent(t *testing.T) {
+	cases := map[string][]byte{
+		"unreadable": []byte(`{"event_id":"not-a-uuid"}`),
+		"bad data":   envelope(t, lifestyle.EventHabitDeleted, `{"habit_id":"`+someHabitID+`"}`),
+	}
+
+	for name, value := range cases {
+		t.Run(name, func(t *testing.T) {
+			err := NewProjector(nil, nil, nil).Handle(context.Background(), value)
+			if !failure.IsPermanent(err) {
+				t.Fatalf("Handle = %v; want a permanent error so the event is dead-lettered without retries", err)
+			}
+		})
+	}
+}
+
+func TestHandleIgnoresEventsNotificationsDoNotUse(t *testing.T) {
+	value := envelope(t, lifestyle.EventEntryDeleted, `{"user_id":"`+someUserID+`","habit_id":"`+someHabitID+`","date":"2026-12-28"}`)
+	if err := NewProjector(nil, nil, nil).Handle(context.Background(), value); err != nil {
+		t.Fatalf("Handle = %v; want nil for an event notifications don't use", err)
 	}
 }

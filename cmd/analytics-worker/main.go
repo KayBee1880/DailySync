@@ -15,8 +15,6 @@ import (
 	"dailysync/internal/platform/kafka"
 )
 
-const consumerGroup = "dailysync-analytics"
-
 func main() {
 	if err := run(); err != nil {
 		log.Fatal(err)
@@ -36,7 +34,14 @@ func run() error {
 	}
 	defer pool.Close()
 
-	consumer, err := kafka.NewConsumer(brokers, "dailysync-analytics-worker", consumerGroup, lifestyle.EntriesTopic)
+	consumer, err := kafka.NewConsumer(kafka.ConsumerConfig{
+		Brokers:         brokers,
+		ClientID:        "dailysync-analytics-worker",
+		Group:           analytics.ConsumerGroup,
+		Topic:           lifestyle.EntriesTopic,
+		DeadLetterTopic: analytics.DeadLetterTopic,
+		Health:          pool.Ping,
+	})
 	if err != nil {
 		return err
 	}
@@ -45,11 +50,14 @@ func run() error {
 	if err := consumer.EnsureTopic(startupCtx, lifestyle.EntriesTopic, lifestyle.EntriesTopicPartitions); err != nil {
 		return err
 	}
+	if err := consumer.EnsureTopic(startupCtx, analytics.DeadLetterTopic, kafka.DeadLetterPartitions); err != nil {
+		return err
+	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	log.Printf("analytics worker started: group %s, topic %s, brokers %v", consumerGroup, lifestyle.EntriesTopic, brokers)
+	log.Printf("analytics worker started: group %s, topic %s, dead letters %s, brokers %v", analytics.ConsumerGroup, lifestyle.EntriesTopic, analytics.DeadLetterTopic, brokers)
 	err = consumer.Run(ctx, analytics.NewProjector(pool).Handle)
 	log.Println("analytics worker stopped")
 	return err
