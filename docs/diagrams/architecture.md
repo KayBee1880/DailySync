@@ -44,7 +44,7 @@ flowchart TB
     GoalsPkg -->|habits + recent entries<br/>via a Go interface| LifestylePkg
     GoalsPkg --> JSONPkg
     LifestylePkg --> DBPkg
-    GoalsPkg --> DBPkg
+    GoalsPkg -->|goal + outbox row,<br/>one transaction| DBPkg
     AnalyticsPkg -->|habit ownership<br/>via a Go interface| LifestylePkg
     AnalyticsPkg --> DBPkg
     NotificationsPkg --> DBPkg
@@ -112,11 +112,20 @@ deleted habit. A replayed event older than either is recorded as processed
 and ignored, so a late replay can't bring back a deleted day or an old
 value.
 
+**Monthly summaries (Milestone 9a):** goals now publish `GoalSet` and
+`GoalCleared` through the outbox, like entries. The analytics worker keeps
+its own copy of each habit's goal and a monthly summary per habit: days
+logged, total, and days that met the goal. A goal change recounts every
+month for that habit. Each event recounts from what analytics has stored,
+so goal events and entry events can arrive in either order and still give
+the same numbers. The API serves them at `GET /habits/{id}/monthly`.
+
 ## Target — Event-Driven
 
 The outbox and relay have existed since Milestone 6, both workers since
-Milestone 7, and dead-letter topics and ordered replays since Milestone 8.
-Next come dashboards (Milestone 9) and observability (Milestone 10).
+Milestone 7, dead-letter topics and ordered replays since Milestone 8, and
+goal events since Milestone 9a. Next come the dashboard (Milestone 9b) and
+observability (Milestone 10).
 The outbox
 guarantees an event is published if and only if its database transaction
 actually committed, avoiding the dual-write problem of publishing directly

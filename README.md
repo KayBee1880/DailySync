@@ -85,7 +85,7 @@ Full current-state and target-state diagrams: [docs/diagrams/architecture.md](do
 - [x] **6. Kafka + transactional outbox**
 - [x] **7. Analytics + notification consumers**
 - [x] **8. Retry handling, idempotency, dead-letter queues**
-- [ ] 9. Dashboards + derived summaries
+- [ ] 9. Dashboards + derived summaries *(in progress: monthly summaries with goal progress done, dashboard next)*
 - [ ] 10. Observability, benchmarking, failure testing, deployment automation
 
 ## Getting started
@@ -300,6 +300,32 @@ curl "http://localhost:8080/habits/<habit-id>/weekly?from=2026-12-14&to=2026-12-
 #  {"week_start":"2026-12-21","days_logged":0,"total":0,"average":null}]}
 ```
 
+### Monthly summaries
+
+Also built by the analytics worker, so they lag a write by about a second.
+
+| Method | Path | Query | Responses |
+|---|---|---|---|
+| `GET` | `/habits/{id}/monthly` | `?from=YYYY-MM&to=YYYY-MM` (both required) | `200` `{from, to, months}` · `400` · `404` |
+
+- **`days_met`** counts the days that meet the habit's **current** goal,
+  with the same rule as streaks: at least / at most the target, or a value
+  above 0 when there's no goal. Unlogged days never count. Changing or
+  removing the goal recounts every month.
+- **Counts, not percentages.** Each month has `days_in_month`,
+  `days_logged` and `days_met`. A rate for the current month depends on
+  what "today" is, which the client knows best.
+- **Every month in the range is listed**, empty ones with zeros and
+  `average: null`. At most 24 months.
+
+```bash
+curl "http://localhost:8080/habits/<habit-id>/monthly?from=2026-11&to=2026-12" \
+  -H "Authorization: Bearer $TOKEN"
+# {"habit_id":"<habit-id>","from":"2026-11","to":"2026-12","months":[
+#  {"month":"2026-11","days_in_month":30,"days_logged":2,"days_met":1,"total":8,"average":4},
+#  {"month":"2026-12","days_in_month":31,"days_logged":2,"days_met":0,"total":4,"average":2}]}
+```
+
 ### Notifications
 
 When an entry brings a habit's streak to **3, 7, 30 or 100 days**, the
@@ -330,23 +356,26 @@ curl -X POST http://localhost:8080/notifications/<id>/read -H "Authorization: Be
 
 ## Events
 
-Saving, replacing or deleting an entry, and deleting a habit, publish events
-to the Kafka topic **`dailysync.entries`** (3 partitions):
+Saving, replacing or deleting an entry, deleting a habit, and setting or
+removing a goal publish events to the Kafka topic **`dailysync.entries`**
+(3 partitions):
 
 | Event | When | `data` fields |
 |---|---|---|
 | `EntryLogged` | an entry is saved (new or replaced) | `user_id`, `habit_id`, `entry_id`, `metric_kind`, `date`, `value`, `created` |
 | `EntryDeleted` | an entry is deleted | `user_id`, `habit_id`, `entry_id`, `date` |
 | `HabitDeleted` | a habit is deleted (its entries go with it) | `user_id`, `habit_id` |
+| `GoalSet` | a goal is set or changed | `user_id`, `habit_id`, `comparison`, `target` |
+| `GoalCleared` | a goal is removed | `user_id`, `habit_id` |
 
 - **Written atomically with the data.** The event row is inserted into an
-  `outbox` table in the same transaction as the entry, so an event exists
-  if and only if the entry was saved. `cmd/outbox-relay` publishes waiting
+  `outbox` table in the same transaction as the change, so an event exists
+  if and only if the change was saved. `cmd/outbox-relay` publishes waiting
   events and marks them sent.
 - **Ordered per user.** The message key is the user ID, so one user's events
   always arrive in order.
 - **Sequenced.** `sequence` is the event's outbox row ID. Writes to the same
-  entry get increasing sequences in commit order, so analytics keeps the
+  entry, or the same goal, get increasing sequences in commit order, so analytics keeps the
   last sequence it applied to each day and ignores anything older, such as
   a dead letter replayed after the entry changed or was deleted. Deleted
   habits leave a tombstone, so late events for them are ignored too.
