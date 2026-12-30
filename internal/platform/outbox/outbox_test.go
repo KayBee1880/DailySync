@@ -42,6 +42,7 @@ func TestMarshalData(t *testing.T) {
 func TestEnvelope(t *testing.T) {
 	created := time.Date(2026, time.December, 27, 19, 30, 0, 0, time.FixedZone("UTC+2", 2*60*60))
 	e := Event{
+		ID:        57,
 		EventID:   "33333333-3333-3333-3333-333333333333",
 		EventType: "EntryLogged",
 		Payload:   []byte(`{"value":8}`),
@@ -56,6 +57,7 @@ func TestEnvelope(t *testing.T) {
 	var got struct {
 		EventID    string          `json:"event_id"`
 		EventType  string          `json:"event_type"`
+		Sequence   int64           `json:"sequence"`
 		OccurredAt string          `json:"occurred_at"`
 		Data       json.RawMessage `json:"data"`
 	}
@@ -65,6 +67,9 @@ func TestEnvelope(t *testing.T) {
 
 	if got.EventID != e.EventID || got.EventType != e.EventType {
 		t.Errorf("id/type = %q/%q; want %q/%q", got.EventID, got.EventType, e.EventID, e.EventType)
+	}
+	if got.Sequence != 57 {
+		t.Errorf("sequence = %d; want the outbox row id, 57", got.Sequence)
 	}
 	if got.OccurredAt != "2026-12-27T17:30:00Z" {
 		t.Errorf("occurred_at = %q; want the time converted to UTC", got.OccurredAt)
@@ -82,6 +87,7 @@ func TestEnvelopeRejectsInvalidPayload(t *testing.T) {
 
 func TestParseEnvelopeRoundTrip(t *testing.T) {
 	e := Event{
+		ID:        58,
 		EventID:   "f88c11ee-7c7d-4d02-8e31-abf949e74d53",
 		EventType: "EntryLogged",
 		Payload:   []byte(`{"value":20}`),
@@ -97,11 +103,24 @@ func TestParseEnvelopeRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ParseEnvelope: %v", err)
 	}
-	if got.EventID != e.EventID || got.EventType != e.EventType || !got.OccurredAt.Equal(e.CreatedAt) {
+	if got.EventID != e.EventID || got.EventType != e.EventType || got.Sequence != e.ID || !got.OccurredAt.Equal(e.CreatedAt) {
 		t.Errorf("got %+v; want the fields Envelope wrote", got)
 	}
 	if string(got.Data) != `{"value":20}` {
 		t.Errorf("data = %s; want the payload unchanged", got.Data)
+	}
+}
+
+func TestParseEnvelopeWithoutSequence(t *testing.T) {
+	value := []byte(`{"event_id":"f88c11ee-7c7d-4d02-8e31-abf949e74d53","event_type":"X",` +
+		`"occurred_at":"2026-12-27T19:33:29Z","data":{}}`)
+
+	got, err := ParseEnvelope(value)
+	if err != nil {
+		t.Fatalf("ParseEnvelope: %v; events published before sequences existed must still be readable", err)
+	}
+	if got.Sequence != 0 {
+		t.Fatalf("sequence = %d; want 0, so the event counts as older than any sequenced one", got.Sequence)
 	}
 }
 
@@ -122,6 +141,8 @@ func TestParseEnvelopeRejectsIncompleteEnvelopes(t *testing.T) {
 		"no time":       `{"event_id":"f88c11ee-7c7d-4d02-8e31-abf949e74d53","event_type":"X","data":{}}`,
 		"no data":       `{"event_id":"f88c11ee-7c7d-4d02-8e31-abf949e74d53","event_type":"X","occurred_at":"2026-12-27T19:33:29Z"}`,
 		"null data":     `{"event_id":"f88c11ee-7c7d-4d02-8e31-abf949e74d53","event_type":"X","occurred_at":"2026-12-27T19:33:29Z","data":null}`,
+		"negative sequence": `{"event_id":"f88c11ee-7c7d-4d02-8e31-abf949e74d53","event_type":"X","sequence":-1,` +
+			`"occurred_at":"2026-12-27T19:33:29Z","data":{}}`,
 	}
 
 	for name, value := range cases {

@@ -105,11 +105,18 @@ one forever.
 `cmd/dlq` lists dead letters and replays them back into `dailysync.entries`
 after a fix. The other worker skips a replayed event it has already handled.
 
-## Target — Event-Driven (Milestone 8b+)
+**Ordered replays (Milestone 8b):** every event carries a `sequence`, its
+outbox row ID. Analytics remembers the last sequence it applied to each
+habit and day, even after the day is deleted, and keeps a tombstone for each
+deleted habit. A replayed event older than either is recorded as processed
+and ignored, so a late replay can't bring back a deleted day or an old
+value.
+
+## Target — Event-Driven
 
 The outbox and relay have existed since Milestone 6, both workers since
-Milestone 7, and dead-letter topics since Milestone 8a. Next, in Milestone
-8b, come sequence numbers, so a replayed event can never undo a later change.
+Milestone 7, and dead-letter topics and ordered replays since Milestone 8.
+Next come dashboards (Milestone 9) and observability (Milestone 10).
 The outbox
 guarantees an event is published if and only if its database transaction
 actually committed, avoiding the dual-write problem of publishing directly

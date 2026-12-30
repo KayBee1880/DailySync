@@ -60,6 +60,23 @@ func TestChangeForDeletes(t *testing.T) {
 	}
 }
 
+func TestChangeForCarriesTheSequence(t *testing.T) {
+	for _, eventType := range []string{lifestyle.EventEntryLogged, lifestyle.EventEntryDeleted, lifestyle.EventHabitDeleted} {
+		ev := received(t, eventType, lifestyle.EntryLogged{
+			UserID: someUserID, HabitID: someHabitID, Date: "2026-12-23", Value: "1",
+		})
+		ev.Sequence = 41
+
+		c, err := changeFor(ev)
+		if err != nil {
+			t.Fatalf("%s: changeFor: %v", eventType, err)
+		}
+		if c.sequence != 41 {
+			t.Fatalf("%s: sequence = %d; want 41 from the envelope", eventType, c.sequence)
+		}
+	}
+}
+
 func TestChangeForIgnoresOtherEventTypes(t *testing.T) {
 	c, err := changeFor(received(t, "GoalChanged", map[string]string{"habit_id": someHabitID}))
 	if c != nil || err != nil {

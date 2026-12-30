@@ -43,8 +43,9 @@ Postgres database, a separate outbox relay (`cmd/outbox-relay`) that
 publishes events to Kafka, and two workers that consume them independently:
 analytics (`cmd/analytics-worker`) and notifications
 (`cmd/notification-worker`). An event a worker can't process goes to that
-worker's dead-letter topic, and `cmd/dlq` lists and replays them. The API
-never talks to Kafka directly.
+worker's dead-letter topic, and `cmd/dlq` lists and replays them. Every
+event carries a sequence number, so a late replay can't undo a newer
+change. The API never talks to Kafka directly.
 
 ```mermaid
 flowchart LR
@@ -83,7 +84,7 @@ Full current-state and target-state diagrams: [docs/diagrams/architecture.md](do
 - [x] **5. Goals + streak calculation**
 - [x] **6. Kafka + transactional outbox**
 - [x] **7. Analytics + notification consumers**
-- [ ] 8. Retry handling, idempotency, dead-letter queues *(in progress: retries and dead-letter topics done, order-safe replays next)*
+- [x] **8. Retry handling, idempotency, dead-letter queues**
 - [ ] 9. Dashboards + derived summaries
 - [ ] 10. Observability, benchmarking, failure testing, deployment automation
 
@@ -121,6 +122,10 @@ To see them, and to send them back once the cause is fixed:
 go run ./cmd/dlq list -consumer analytics
 go run ./cmd/dlq replay -consumer analytics
 ```
+
+Replays are safe even after later changes: analytics ignores an event
+older than the last change it applied to that day, or one for a habit that
+has since been deleted.
 
 Tests: `go test ./...` needs nothing running. The analytics and
 notifications database tests are skipped unless `DAILYSYNC_TEST_DATABASE_URL` points at a migrated
@@ -340,6 +345,12 @@ to the Kafka topic **`dailysync.entries`** (3 partitions):
   events and marks them sent.
 - **Ordered per user.** The message key is the user ID, so one user's events
   always arrive in order.
+- **Sequenced.** `sequence` is the event's outbox row ID. Writes to the same
+  entry get increasing sequences in commit order, so analytics keeps the
+  last sequence it applied to each day and ignores anything older, such as
+  a dead letter replayed after the entry changed or was deleted. Deleted
+  habits leave a tombstone, so late events for them are ignored too.
+  Events from before sequences existed count as the oldest.
 - **At-least-once.** An event can occasionally be delivered twice (e.g.
   after a relay crash), so consumers skip any `event_id` they've already
   processed. Each worker records processed IDs in the same transaction as
@@ -363,6 +374,7 @@ Message value:
 {
   "event_id": "f88c11ee-7c7d-4d02-8e31-abf949e74d53",
   "event_type": "EntryLogged",
+  "sequence": 24,
   "occurred_at": "2026-12-27T19:33:29.047883Z",
   "data": {
     "user_id": "<user-id>", "habit_id": "<habit-id>", "entry_id": "<entry-id>",

@@ -29,6 +29,7 @@ type Event struct {
 type Received struct {
 	EventID    string
 	EventType  string
+	Sequence   int64
 	OccurredAt time.Time
 	Data       json.RawMessage
 }
@@ -36,6 +37,7 @@ type Received struct {
 type envelope struct {
 	EventID    string          `json:"event_id"`
 	EventType  string          `json:"event_type"`
+	Sequence   int64           `json:"sequence,omitempty"`
 	OccurredAt time.Time       `json:"occurred_at"`
 	Data       json.RawMessage `json:"data"`
 }
@@ -77,6 +79,7 @@ func Envelope(e Event) ([]byte, error) {
 	return json.Marshal(envelope{
 		EventID:    e.EventID,
 		EventType:  e.EventType,
+		Sequence:   e.ID,
 		OccurredAt: e.CreatedAt.UTC(),
 		Data:       json.RawMessage(e.Payload),
 	})
@@ -93,6 +96,8 @@ func ParseEnvelope(value []byte) (Received, error) {
 		return Received{}, fmt.Errorf("outbox: envelope event_id %q is not a UUID", env.EventID)
 	case env.EventType == "":
 		return Received{}, fmt.Errorf("outbox: envelope %s has no event_type", env.EventID)
+	case env.Sequence < 0:
+		return Received{}, fmt.Errorf("outbox: envelope %s has a negative sequence %d", env.EventID, env.Sequence)
 	case env.OccurredAt.IsZero():
 		return Received{}, fmt.Errorf("outbox: envelope %s has no occurred_at", env.EventID)
 	case len(env.Data) == 0 || string(env.Data) == "null":
@@ -102,6 +107,7 @@ func ParseEnvelope(value []byte) (Received, error) {
 	return Received{
 		EventID:    env.EventID,
 		EventType:  env.EventType,
+		Sequence:   env.Sequence,
 		OccurredAt: env.OccurredAt,
 		Data:       env.Data,
 	}, nil
