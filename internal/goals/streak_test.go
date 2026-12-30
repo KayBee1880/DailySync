@@ -108,9 +108,9 @@ func TestParseToday(t *testing.T) {
 	}
 
 	for _, tc := range cases {
-		_, err := svc.parseToday(tc.raw)
+		_, err := svc.ParseToday(tc.raw)
 		if (err == nil) != tc.valid {
-			t.Errorf("parseToday(%q) err = %v; want valid=%v", tc.raw, err, tc.valid)
+			t.Errorf("ParseToday(%q) err = %v; want valid=%v", tc.raw, err, tc.valid)
 		}
 	}
 }
@@ -137,5 +137,42 @@ func TestStreakOnHasNoTodayWindow(t *testing.T) {
 	assertErrKind(t, err, ErrNotFound)
 	if habits.getCalls != 1 {
 		t.Fatalf("GetHabit called %d times; a date years from now must still be looked up, not rejected", habits.getCalls)
+	}
+}
+
+func TestFeedRecordsTodaysValue(t *testing.T) {
+	counter := newStreakCounter(testToday)
+	counter.feed(entriesFor(logged{0, "7.50"}, logged{1, "3.00"}), rule{})
+
+	s := counter.streak(someHabitID, nil)
+	if s.TodayValue == nil || *s.TodayValue != "7.50" {
+		t.Fatalf("TodayValue = %v; want 7.50 from today's entry", s.TodayValue)
+	}
+	if s.Current != 2 || !s.DoneToday {
+		t.Fatalf("streak = %+v; want 2 days, done today", s)
+	}
+}
+
+func TestFeedLeavesTodaysValueEmptyWhenNotLogged(t *testing.T) {
+	counter := newStreakCounter(testToday)
+	counter.feed(entriesFor(logged{1, "3.00"}), rule{})
+
+	if s := counter.streak(someHabitID, nil); s.TodayValue != nil || s.Current != 1 || s.DoneToday {
+		t.Fatalf("streak = %+v; want no value today, 1 day, not done", s)
+	}
+}
+
+func TestFeedReportsWhetherTheStreakCouldContinue(t *testing.T) {
+	unbroken := newStreakCounter(testToday)
+	if !unbroken.feed(entriesFor(logged{0, "1"}, logged{1, "1"}, logged{2, "1"}), rule{}) {
+		t.Fatal("feed = false for three consecutive days; want true, so the caller fetches older entries")
+	}
+
+	broken := newStreakCounter(testToday)
+	if broken.feed(entriesFor(logged{0, "1"}, logged{2, "1"}, logged{3, "1"}), rule{}) {
+		t.Fatal("feed = true across a missed day; want false, so the caller stops")
+	}
+	if broken.current != 1 {
+		t.Fatalf("current = %d; want 1 (the gap ends the streak)", broken.current)
 	}
 }

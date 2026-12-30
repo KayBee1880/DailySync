@@ -4,23 +4,27 @@ import (
 	"context"
 	"errors"
 	"time"
+
+	"dailysync/internal/lifestyle"
 )
 
 const (
 	dateLayout     = "2006-01-02"
 	streakPageSize = 400
+	batchWindow    = 60
 )
 
 type Streak struct {
-	HabitID   string
-	Today     time.Time
-	Current   int
-	DoneToday bool
-	Goal      *Goal
+	HabitID    string
+	Today      time.Time
+	Current    int
+	DoneToday  bool
+	TodayValue *string
+	Goal       *Goal
 }
 
 func (s *Service) GetStreak(ctx context.Context, userID, habitID, today string) (Streak, error) {
-	day, err := s.parseToday(today)
+	day, err := s.ParseToday(today)
 	if err != nil {
 		return Streak{}, err
 	}
@@ -51,13 +55,57 @@ func (s *Service) StreakOn(ctx context.Context, userID, habitID string, day time
 		return Streak{}, err
 	}
 
-	return Streak{
-		HabitID:   habit.ID,
-		Today:     day,
-		Current:   counter.current,
-		DoneToday: counter.doneToday,
-		Goal:      goal,
-	}, nil
+	return counter.streak(habit.ID, goal), nil
+}
+
+func (s *Service) StreaksOn(ctx context.Context, userID string, habits []lifestyle.Habit, day time.Time) (map[string]Streak, error) {
+	y, m, d := day.Date()
+	day = time.Date(y, m, d, 0, 0, 0, 0, time.UTC)
+
+	streaks := make(map[string]Streak, len(habits))
+	if len(habits) == 0 {
+		return streaks, nil
+	}
+
+	ids := make([]string, len(habits))
+	for i, h := range habits {
+		ids[i] = h.ID
+	}
+
+	goals, err := s.store.listGoals(ctx, userID, ids)
+	if err != nil {
+		return nil, err
+	}
+
+	recent, err := s.habits.RecentEntriesForHabits(ctx, userID, ids, day, batchWindow)
+	if err != nil {
+		return nil, fromLifestyle(err)
+	}
+
+	for _, id := range ids {
+		var goal *Goal
+		if g, ok := goals[id]; ok {
+			goal = &g
+		}
+
+		r, err := ruleFor(goal)
+		if err != nil {
+			return nil, err
+		}
+
+		counter := newStreakCounter(day)
+		entries := recent[id]
+		if counter.feed(entries, r) && len(entries) == batchWindow {
+			upTo := entries[len(entries)-1].Date.AddDate(0, 0, -1)
+			if err := s.continueStreak(ctx, userID, id, counter, r, upTo); err != nil {
+				return nil, err
+			}
+		}
+
+		streaks[id] = counter.streak(id, goal)
+	}
+
+	return streaks, nil
 }
 
 func (s *Service) countStreak(ctx context.Context, userID, habitID string, today time.Time, goal *Goal) (*streakCounter, error) {
@@ -67,27 +115,29 @@ func (s *Service) countStreak(ctx context.Context, userID, habitID string, today
 	}
 
 	counter := newStreakCounter(today)
-	upTo := today
+	if err := s.continueStreak(ctx, userID, habitID, counter, r, today); err != nil {
+		return nil, err
+	}
+
+	return counter, nil
+}
+
+func (s *Service) continueStreak(ctx context.Context, userID, habitID string, counter *streakCounter, r rule, upTo time.Time) error {
 	for {
 		entries, err := s.habits.RecentEntries(ctx, userID, habitID, upTo, streakPageSize)
 		if err != nil {
-			return nil, fromLifestyle(err)
+			return fromLifestyle(err)
 		}
 
-		for _, e := range entries {
-			if !counter.add(e.Date, r.met(e.Value)) {
-				return counter, nil
-			}
-		}
-		if len(entries) < streakPageSize {
-			return counter, nil
+		if !counter.feed(entries, r) || len(entries) < streakPageSize {
+			return nil
 		}
 
 		upTo = entries[len(entries)-1].Date.AddDate(0, 0, -1)
 	}
 }
 
-func (s *Service) parseToday(raw string) (time.Time, error) {
+func (s *Service) ParseToday(raw string) (time.Time, error) {
 	if raw == "" {
 		return time.Time{}, &ValidationError{Message: "today query parameter is required (YYYY-MM-DD, the user's local date)"}
 	}
@@ -107,10 +157,36 @@ func (s *Service) parseToday(raw string) (time.Time, error) {
 }
 
 type streakCounter struct {
-	today     time.Time
-	next      time.Time
-	current   int
-	doneToday bool
+	today      time.Time
+	next       time.Time
+	current    int
+	doneToday  bool
+	todayValue *string
+}
+
+func (c *streakCounter) feed(entries []lifestyle.Entry, r rule) bool {
+	for _, e := range entries {
+		if e.Date.Equal(c.today) {
+			value := e.Value
+			c.todayValue = &value
+		}
+		if !c.add(e.Date, r.met(e.Value)) {
+			return false
+		}
+	}
+
+	return true
+}
+
+func (c *streakCounter) streak(habitID string, goal *Goal) Streak {
+	return Streak{
+		HabitID:    habitID,
+		Today:      c.today,
+		Current:    c.current,
+		DoneToday:  c.doneToday,
+		TodayValue: c.todayValue,
+		Goal:       goal,
+	}
 }
 
 func newStreakCounter(today time.Time) *streakCounter {

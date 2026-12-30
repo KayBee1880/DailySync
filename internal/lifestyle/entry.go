@@ -118,6 +118,24 @@ func (s *Service) RecentEntries(ctx context.Context, userID, habitID string, upT
 	return s.store.listRecentEntries(ctx, userID, habitID, upTo, limit)
 }
 
+func (s *Service) RecentEntriesForHabits(ctx context.Context, userID string, habitIDs []string, upTo time.Time, limit int) (map[string][]Entry, error) {
+	if limit <= 0 {
+		return nil, fmt.Errorf("lifestyle: recent entries limit must be positive, got %d", limit)
+	}
+
+	ids := make([]string, 0, len(habitIDs))
+	for _, id := range habitIDs {
+		if isUUID(id) {
+			ids = append(ids, id)
+		}
+	}
+	if len(ids) == 0 {
+		return map[string][]Entry{}, nil
+	}
+
+	return s.store.listRecentEntriesForHabits(ctx, userID, ids, upTo, limit)
+}
+
 func (s *Service) DeleteEntry(ctx context.Context, userID, habitID, date string) error {
 	if !isUUID(habitID) {
 		return ErrNotFound
