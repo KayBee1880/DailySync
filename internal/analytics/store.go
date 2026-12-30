@@ -71,6 +71,58 @@ func (s *store) listMonths(ctx context.Context, userID, habitID string, first, l
 	return months, nil
 }
 
+func (s *store) weeksStarting(ctx context.Context, userID string, habitIDs []string, start time.Time) (map[string]Week, error) {
+	rows, err := s.pool.Query(ctx,
+		`SELECT habit_id, week_start, days_logged, total::text, round(total / days_logged, 2)::text
+		 FROM analytics_weekly_summaries
+		 WHERE user_id = $1 AND habit_id = ANY($2::uuid[]) AND week_start = $3`,
+		userID, habitIDs, start,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("analytics: select current weeks: %w", err)
+	}
+
+	weeks := make(map[string]Week)
+	var habitID, average string
+	var w Week
+	if _, err := pgx.ForEachRow(rows, []any{&habitID, &w.Start, &w.DaysLogged, &w.Total, &average}, func() error {
+		avg := average
+		w.Average = &avg
+		weeks[habitID] = w
+		return nil
+	}); err != nil {
+		return nil, fmt.Errorf("analytics: scan current weeks: %w", err)
+	}
+
+	return weeks, nil
+}
+
+func (s *store) monthsStarting(ctx context.Context, userID string, habitIDs []string, start time.Time) (map[string]Month, error) {
+	rows, err := s.pool.Query(ctx,
+		`SELECT habit_id, month_start, days_logged, days_met, total::text, round(total / days_logged, 2)::text
+		 FROM analytics_monthly_summaries
+		 WHERE user_id = $1 AND habit_id = ANY($2::uuid[]) AND month_start = $3`,
+		userID, habitIDs, start,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("analytics: select current months: %w", err)
+	}
+
+	months := make(map[string]Month)
+	var habitID, average string
+	var m Month
+	if _, err := pgx.ForEachRow(rows, []any{&habitID, &m.Start, &m.DaysLogged, &m.DaysMet, &m.Total, &average}, func() error {
+		avg := average
+		m.Average = &avg
+		months[habitID] = m
+		return nil
+	}); err != nil {
+		return nil, fmt.Errorf("analytics: scan current months: %w", err)
+	}
+
+	return months, nil
+}
+
 func markProcessed(ctx context.Context, tx pgx.Tx, consumer, eventID string) (bool, error) {
 	tag, err := tx.Exec(ctx,
 		`INSERT INTO processed_events (consumer, event_id) VALUES ($1, $2) ON CONFLICT DO NOTHING`,

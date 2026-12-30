@@ -11,6 +11,7 @@ import (
 
 	"dailysync/internal/analytics"
 	"dailysync/internal/auth"
+	"dailysync/internal/dashboard"
 	"dailysync/internal/goals"
 	"dailysync/internal/lifestyle"
 	"dailysync/internal/notifications"
@@ -46,6 +47,7 @@ func run() error {
 	goalsService := goals.NewService(pool, lifestyleService)
 	analyticsService := analytics.NewService(pool, lifestyleService)
 	notificationsService := notifications.NewService(pool)
+	dashboardService := dashboard.NewService(lifestyleService, goalsService, analyticsService, notificationsService)
 
 	server := &http.Server{
 		Addr: ":" + port,
@@ -55,6 +57,7 @@ func run() error {
 			Goals:         goals.NewHandler(goalsService),
 			Analytics:     analytics.NewHandler(analyticsService),
 			Notifications: notifications.NewHandler(notificationsService),
+			Dashboard:     dashboard.NewHandler(dashboardService),
 		}),
 	}
 

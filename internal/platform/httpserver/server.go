@@ -10,6 +10,7 @@ import (
 
 	"dailysync/internal/analytics"
 	"dailysync/internal/auth"
+	"dailysync/internal/dashboard"
 	"dailysync/internal/goals"
 	"dailysync/internal/lifestyle"
 	"dailysync/internal/notifications"
@@ -21,6 +22,7 @@ type Handlers struct {
 	Goals         *goals.Handler
 	Analytics     *analytics.Handler
 	Notifications *notifications.Handler
+	Dashboard     *dashboard.Handler
 }
 
 func NewRouter(pool *pgxpool.Pool, h Handlers) http.Handler {
@@ -62,6 +64,8 @@ func NewRouter(pool *pgxpool.Pool, h Handlers) http.Handler {
 
 	mux.Handle("GET /notifications", protected(h.Notifications.List))
 	mux.Handle("POST /notifications/{id}/read", protected(h.Notifications.MarkRead))
+
+	mux.Handle("GET /dashboard", protected(h.Dashboard.Get))
 
 	return mux
 }

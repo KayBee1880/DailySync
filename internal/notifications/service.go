@@ -60,6 +60,10 @@ func (s *Service) List(ctx context.Context, userID, unread string) ([]Notificati
 	return s.store.list(ctx, userID, unreadOnly, listLimit)
 }
 
+func (s *Service) UnreadCount(ctx context.Context, userID string) (int, error) {
+	return s.store.countUnread(ctx, userID)
+}
+
 func (s *Service) MarkRead(ctx context.Context, userID, id string) error {
 	if !isUUID(id) {
 		return ErrNotFound

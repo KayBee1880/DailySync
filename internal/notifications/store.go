@@ -38,6 +38,18 @@ func (s *store) list(ctx context.Context, userID string, unreadOnly bool, limit 
 	return list, nil
 }
 
+func (s *store) countUnread(ctx context.Context, userID string) (int, error) {
+	var n int
+	if err := s.pool.QueryRow(ctx,
+		`SELECT count(*) FROM notifications WHERE user_id = $1 AND read_at IS NULL`,
+		userID,
+	).Scan(&n); err != nil {
+		return 0, fmt.Errorf("notifications: count unread: %w", err)
+	}
+
+	return n, nil
+}
+
 func (s *store) markRead(ctx context.Context, userID, id string) error {
 	tag, err := s.pool.Exec(ctx,
 		`UPDATE notifications SET read_at = coalesce(read_at, now()) WHERE id = $1 AND user_id = $2`,
