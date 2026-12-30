@@ -9,6 +9,12 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
+const daysMet = `count(*) FILTER (WHERE CASE g.comparison
+	WHEN 'at_least' THEN d.value >= g.target
+	WHEN 'at_most' THEN d.value <= g.target
+	ELSE d.value > 0
+END)`
+
 type store struct {
 	pool *pgxpool.Pool
 }
@@ -37,6 +43,32 @@ func (s *store) listWeeks(ctx context.Context, userID, habitID string, first, la
 	}
 
 	return weeks, nil
+}
+
+func (s *store) listMonths(ctx context.Context, userID, habitID string, first, last time.Time) ([]Month, error) {
+	rows, err := s.pool.Query(ctx,
+		`SELECT month_start, days_logged, days_met, total::text, round(total / days_logged, 2)::text
+		 FROM analytics_monthly_summaries
+		 WHERE user_id = $1 AND habit_id = $2 AND month_start BETWEEN $3 AND $4
+		 ORDER BY month_start`,
+		userID, habitID, first, last,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("analytics: select months: %w", err)
+	}
+
+	months, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (Month, error) {
+		var m Month
+		var average string
+		err := row.Scan(&m.Start, &m.DaysLogged, &m.DaysMet, &m.Total, &average)
+		m.Average = &average
+		return m, err
+	})
+	if err != nil {
+		return nil, fmt.Errorf("analytics: scan months: %w", err)
+	}
+
+	return months, nil
 }
 
 func markProcessed(ctx context.Context, tx pgx.Tx, consumer, eventID string) (bool, error) {
@@ -79,6 +111,29 @@ func claimDay(ctx context.Context, tx pgx.Tx, c change) (bool, error) {
 	return tag.RowsAffected() == 1, nil
 }
 
+func claimGoal(ctx context.Context, tx pgx.Tx, c change) (bool, error) {
+	var comparison, target *string
+	if c.kind == setGoal {
+		cmp := string(c.comparison)
+		comparison, target = &cmp, &c.target
+	}
+
+	tag, err := tx.Exec(ctx,
+		`INSERT INTO analytics_goals (habit_id, comparison, target, sequence)
+		 VALUES ($1, $2, $3, $4)
+		 ON CONFLICT (habit_id) DO UPDATE
+		 SET comparison = EXCLUDED.comparison, target = EXCLUDED.target,
+		     sequence = EXCLUDED.sequence, updated_at = now()
+		 WHERE analytics_goals.sequence <= EXCLUDED.sequence`,
+		c.habitID, comparison, target, c.sequence,
+	)
+	if err != nil {
+		return false, fmt.Errorf("claim goal: %w", err)
+	}
+
+	return tag.RowsAffected() == 1, nil
+}
+
 func upsertDay(ctx context.Context, tx pgx.Tx, c change) error {
 	if _, err := tx.Exec(ctx,
 		`INSERT INTO analytics_daily_values (habit_id, entry_date, user_id, value)
@@ -90,7 +145,7 @@ func upsertDay(ctx context.Context, tx pgx.Tx, c change) error {
 		return fmt.Errorf("upsert daily value: %w", err)
 	}
 
-	return refreshWeek(ctx, tx, c.habitID, weekStart(c.day))
+	return refreshPeriods(ctx, tx, c)
 }
 
 func deleteDay(ctx context.Context, tx pgx.Tx, c change) error {
@@ -101,7 +156,16 @@ func deleteDay(ctx context.Context, tx pgx.Tx, c change) error {
 		return fmt.Errorf("delete daily value: %w", err)
 	}
 
-	return refreshWeek(ctx, tx, c.habitID, weekStart(c.day))
+	return refreshPeriods(ctx, tx, c)
+}
+
+func refreshPeriods(ctx context.Context, tx pgx.Tx, c change) error {
+	if err := refreshWeek(ctx, tx, c.habitID, weekStart(c.day)); err != nil {
+		return err
+	}
+
+	month := monthStart(c.day)
+	return rebuildMonths(ctx, tx, c.habitID, &month)
 }
 
 func deleteHabit(ctx context.Context, tx pgx.Tx, c change) error {
@@ -119,6 +183,12 @@ func deleteHabit(ctx context.Context, tx pgx.Tx, c change) error {
 	}
 	if _, err := tx.Exec(ctx, `DELETE FROM analytics_weekly_summaries WHERE habit_id = $1`, c.habitID); err != nil {
 		return fmt.Errorf("delete habit weekly summaries: %w", err)
+	}
+	if _, err := tx.Exec(ctx, `DELETE FROM analytics_monthly_summaries WHERE habit_id = $1`, c.habitID); err != nil {
+		return fmt.Errorf("delete habit monthly summaries: %w", err)
+	}
+	if _, err := tx.Exec(ctx, `DELETE FROM analytics_goals WHERE habit_id = $1`, c.habitID); err != nil {
+		return fmt.Errorf("delete habit goal: %w", err)
 	}
 
 	return nil
@@ -141,6 +211,31 @@ func refreshWeek(ctx context.Context, tx pgx.Tx, habitID string, start time.Time
 		habitID, start, start.AddDate(0, 0, 6),
 	); err != nil {
 		return fmt.Errorf("rebuild weekly summary: %w", err)
+	}
+
+	return nil
+}
+
+func rebuildMonths(ctx context.Context, tx pgx.Tx, habitID string, month *time.Time) error {
+	if _, err := tx.Exec(ctx,
+		`DELETE FROM analytics_monthly_summaries
+		 WHERE habit_id = $1 AND ($2::date IS NULL OR month_start = $2)`,
+		habitID, month,
+	); err != nil {
+		return fmt.Errorf("clear monthly summaries: %w", err)
+	}
+
+	if _, err := tx.Exec(ctx,
+		`INSERT INTO analytics_monthly_summaries (habit_id, month_start, user_id, days_logged, days_met, total)
+		 SELECT d.habit_id, date_trunc('month', d.entry_date)::date, d.user_id, count(*), `+daysMet+`, sum(d.value)
+		 FROM analytics_daily_values d
+		 LEFT JOIN analytics_goals g ON g.habit_id = d.habit_id
+		 WHERE d.habit_id = $1
+		   AND ($2::date IS NULL OR (d.entry_date >= $2 AND d.entry_date < $2::date + interval '1 month'))
+		 GROUP BY d.habit_id, date_trunc('month', d.entry_date), d.user_id`,
+		habitID, month,
+	); err != nil {
+		return fmt.Errorf("rebuild monthly summaries: %w", err)
 	}
 
 	return nil

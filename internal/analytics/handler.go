@@ -33,6 +33,47 @@ type weeklyResponse struct {
 	Weeks   []weekResponse `json:"weeks"`
 }
 
+type monthResponse struct {
+	Month       string       `json:"month"`
+	DaysInMonth int          `json:"days_in_month"`
+	DaysLogged  int          `json:"days_logged"`
+	DaysMet     int          `json:"days_met"`
+	Total       json.Number  `json:"total"`
+	Average     *json.Number `json:"average"`
+}
+
+type monthlyResponse struct {
+	HabitID string          `json:"habit_id"`
+	From    string          `json:"from"`
+	To      string          `json:"to"`
+	Months  []monthResponse `json:"months"`
+}
+
+func toMonthlyResponse(s MonthlySummary) monthlyResponse {
+	months := make([]monthResponse, 0, len(s.Months))
+	for _, m := range s.Months {
+		mr := monthResponse{
+			Month:       m.Start.Format(monthLayout),
+			DaysInMonth: m.DaysInMonth(),
+			DaysLogged:  m.DaysLogged,
+			DaysMet:     m.DaysMet,
+			Total:       json.Number(lifestyle.FormatValue(m.Total)),
+		}
+		if m.Average != nil {
+			average := json.Number(lifestyle.FormatValue(*m.Average))
+			mr.Average = &average
+		}
+		months = append(months, mr)
+	}
+
+	return monthlyResponse{
+		HabitID: s.HabitID,
+		From:    s.From.Format(monthLayout),
+		To:      s.To.Format(monthLayout),
+		Months:  months,
+	}
+}
+
 func toWeeklyResponse(s WeeklySummary) weeklyResponse {
 	weeks := make([]weekResponse, 0, len(s.Weeks))
 	for _, w := range s.Weeks {
@@ -70,6 +111,22 @@ func (h *Handler) GetWeekly(w http.ResponseWriter, r *http.Request) {
 	}
 
 	httpjson.Write(w, http.StatusOK, toWeeklyResponse(summary))
+}
+
+func (h *Handler) GetMonthly(w http.ResponseWriter, r *http.Request) {
+	userID, ok := currentUserID(w, r)
+	if !ok {
+		return
+	}
+
+	q := r.URL.Query()
+	summary, err := h.svc.GetMonthly(r.Context(), userID, r.PathValue("id"), q.Get("from"), q.Get("to"))
+	if err != nil {
+		writeError(w, r, err)
+		return
+	}
+
+	httpjson.Write(w, http.StatusOK, toMonthlyResponse(summary))
 }
 
 func currentUserID(w http.ResponseWriter, r *http.Request) (string, bool) {

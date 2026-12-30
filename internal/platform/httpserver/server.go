@@ -58,6 +58,7 @@ func NewRouter(pool *pgxpool.Pool, h Handlers) http.Handler {
 	mux.Handle("GET /habits/{id}/streak", protected(h.Goals.GetStreak))
 
 	mux.Handle("GET /habits/{id}/weekly", protected(h.Analytics.GetWeekly))
+	mux.Handle("GET /habits/{id}/monthly", protected(h.Analytics.GetMonthly))
 
 	mux.Handle("GET /notifications", protected(h.Notifications.List))
 	mux.Handle("POST /notifications/{id}/read", protected(h.Notifications.MarkRead))

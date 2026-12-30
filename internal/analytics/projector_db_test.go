@@ -11,6 +11,7 @@ import (
 
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"dailysync/internal/goals"
 	"dailysync/internal/lifestyle"
 	"dailysync/internal/platform/db"
 	"dailysync/internal/platform/failure"
@@ -50,6 +51,8 @@ func newDBFixture(t *testing.T) *dbFixture {
 		pool.Exec(ctx, `DELETE FROM analytics_weekly_summaries WHERE habit_id = $1`, f.habitID)
 		pool.Exec(ctx, `DELETE FROM analytics_day_versions WHERE habit_id = $1`, f.habitID)
 		pool.Exec(ctx, `DELETE FROM analytics_deleted_habits WHERE habit_id = $1`, f.habitID)
+		pool.Exec(ctx, `DELETE FROM analytics_goals WHERE habit_id = $1`, f.habitID)
+		pool.Exec(ctx, `DELETE FROM analytics_monthly_summaries WHERE habit_id = $1`, f.habitID)
 		pool.Exec(ctx, `DELETE FROM processed_events WHERE consumer = $1 AND event_id::text = ANY($2)`, consumerName, f.eventIDs)
 		pool.Close()
 	})
@@ -127,6 +130,55 @@ func (f *dbFixture) handle(value []byte) {
 
 func (f *dbFixture) habitDeleted() []byte {
 	return f.event(lifestyle.EventHabitDeleted, lifestyle.HabitDeleted{UserID: f.userID, HabitID: f.habitID})
+}
+
+func (f *dbFixture) goalSet(comparison goals.Comparison, target string) []byte {
+	return f.event(goals.EventGoalSet, goals.GoalSet{
+		UserID: f.userID, HabitID: f.habitID, Comparison: comparison, Target: json.Number(target),
+	})
+}
+
+func (f *dbFixture) goalCleared() []byte {
+	return f.event(goals.EventGoalCleared, goals.GoalCleared{UserID: f.userID, HabitID: f.habitID})
+}
+
+func (f *dbFixture) months(from, to string) []Month {
+	f.t.Helper()
+
+	first, err := time.Parse(monthLayout, from)
+	if err != nil {
+		f.t.Fatalf("bad month %q: %v", from, err)
+	}
+	last, err := time.Parse(monthLayout, to)
+	if err != nil {
+		f.t.Fatalf("bad month %q: %v", to, err)
+	}
+
+	months, err := (&store{pool: f.pool}).listMonths(context.Background(), f.userID, f.habitID, first, last)
+	if err != nil {
+		f.t.Fatalf("listMonths: %v", err)
+	}
+
+	return months
+}
+
+func (f *dbFixture) month(m string) string {
+	f.t.Helper()
+
+	months := f.months(m, m)
+	if len(months) == 0 {
+		return m + " none"
+	}
+
+	return fmt.Sprintf("%s logged=%d met=%d total=%s", m, months[0].DaysLogged, months[0].DaysMet, months[0].Total)
+}
+
+func (f *dbFixture) assertMonth(m, want string) {
+	f.t.Helper()
+
+	if got := f.month(m); got != m+" "+want {
+		f.t.Fatalf("month = %s; want %s %s", got, m, want)
+	}
 }
 
 func (f *dbFixture) count(query string, args ...any) int {
@@ -317,5 +369,102 @@ func TestProjectorReportsEventsTheDatabaseRejectsAsPermanent(t *testing.T) {
 	}
 	if processed != 0 {
 		t.Fatal("the rejected event was recorded as processed; a replay after a fix would be skipped as a duplicate")
+	}
+}
+
+func TestProjectorCountsDaysMetAgainstTheGoal(t *testing.T) {
+	f := newDBFixture(t)
+
+	f.handle(f.logged("2026-12-01", "3"))
+	f.handle(f.logged("2026-12-02", "0"))
+	f.handle(f.logged("2026-12-03", "8"))
+	f.assertMonth("2026-12", "logged=3 met=2 total=11.00")
+
+	f.handle(f.goalSet(goals.AtLeast, "5"))
+	f.assertMonth("2026-12", "logged=3 met=1 total=11.00")
+
+	f.handle(f.goalSet(goals.AtMost, "3"))
+	f.assertMonth("2026-12", "logged=3 met=2 total=11.00")
+
+	f.handle(f.goalCleared())
+	f.assertMonth("2026-12", "logged=3 met=2 total=11.00")
+	if n := f.count(`SELECT count(*) FROM analytics_goals WHERE habit_id = $1 AND comparison IS NULL`, f.habitID); n != 1 {
+		t.Fatalf("cleared goal left %d tombstone row(s); want 1, so an older GoalSet replay can't win", n)
+	}
+}
+
+func TestProjectorRecountsEveryMonthWhenTheGoalChanges(t *testing.T) {
+	f := newDBFixture(t)
+
+	f.handle(f.logged("2026-11-30", "6"))
+	f.handle(f.logged("2026-12-01", "4"))
+	f.handle(f.goalSet(goals.AtLeast, "5"))
+
+	f.assertMonth("2026-11", "logged=1 met=1 total=6.00")
+	f.assertMonth("2026-12", "logged=1 met=0 total=4.00")
+}
+
+func TestProjectorKeepsMonthlySummariesInStep(t *testing.T) {
+	f := newDBFixture(t)
+
+	f.handle(f.logged("2026-12-01", "5"))
+	f.handle(f.logged("2026-12-31", "7"))
+	f.handle(f.logged("2027-01-01", "2"))
+	f.assertMonth("2026-12", "logged=2 met=2 total=12.00")
+	f.assertMonth("2027-01", "logged=1 met=1 total=2.00")
+
+	f.handle(f.logged("2026-12-31", "1"))
+	f.assertMonth("2026-12", "logged=2 met=2 total=6.00")
+
+	f.handle(f.deleted("2027-01-01"))
+	f.assertMonth("2027-01", "none")
+	f.assertMonth("2026-12", "logged=2 met=2 total=6.00")
+}
+
+func TestProjectorGoalAndEntryOrderDoesNotMatter(t *testing.T) {
+	entriesFirst := newDBFixture(t)
+	entriesFirst.handle(entriesFirst.logged("2026-12-01", "6"))
+	entriesFirst.handle(entriesFirst.logged("2026-12-02", "2"))
+	entriesFirst.handle(entriesFirst.goalSet(goals.AtLeast, "5"))
+
+	goalFirst := newDBFixture(t)
+	goalFirst.handle(goalFirst.goalSet(goals.AtLeast, "5"))
+	goalFirst.handle(goalFirst.logged("2026-12-01", "6"))
+	goalFirst.handle(goalFirst.logged("2026-12-02", "2"))
+
+	a, b := entriesFirst.month("2026-12"), goalFirst.month("2026-12")
+	if a != b || a != "2026-12 logged=2 met=1 total=8.00" {
+		t.Fatalf("entries first: %s; goal first: %s; want both logged=2 met=1 total=8.00", a, b)
+	}
+}
+
+func TestProjectorSkipsAStaleGoalEvent(t *testing.T) {
+	f := newDBFixture(t)
+
+	deadLettered := f.goalSet(goals.AtLeast, "9")
+	f.handle(f.goalSet(goals.AtLeast, "2"))
+	f.handle(f.logged("2026-12-01", "5"))
+	f.handle(deadLettered)
+
+	f.assertMonth("2026-12", "logged=1 met=1 total=5.00")
+	if n := f.count(`SELECT count(*) FROM analytics_goals WHERE habit_id = $1 AND target = 2`, f.habitID); n != 1 {
+		t.Fatal("the replayed older goal replaced the newer one")
+	}
+}
+
+func TestProjectorRemovesADeletedHabitsGoalAndMonths(t *testing.T) {
+	f := newDBFixture(t)
+
+	deadLettered := f.goalSet(goals.AtLeast, "1")
+	f.handle(f.logged("2026-12-01", "5"))
+	f.handle(f.goalSet(goals.AtLeast, "3"))
+	f.handle(f.habitDeleted())
+	f.handle(deadLettered)
+
+	if months := f.months("2026-12", "2026-12"); len(months) != 0 {
+		t.Fatalf("deleted habit still has monthly summaries: %+v", months)
+	}
+	if n := f.count(`SELECT count(*) FROM analytics_goals WHERE habit_id = $1`, f.habitID); n != 0 {
+		t.Fatalf("deleted habit still has %d goal row(s)", n)
 	}
 }
