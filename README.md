@@ -49,7 +49,7 @@ change. The API never talks to Kafka directly.
 
 ```mermaid
 flowchart LR
-    Client["Client app"] -->|REST/JSON| API["Go API service<br/>(auth · lifestyle · goals · analytics · notifications)"]
+    Client["Client app"] -->|REST/JSON| API["Go API service<br/>(auth · lifestyle · goals · analytics ·<br/>notifications · dashboard)"]
     API -->|data + outbox rows,<br/>one transaction| PG[("PostgreSQL")]
     Relay["Outbox relay"] -->|poll, mark sent| PG
     Relay -->|events| Kafka[["Kafka"]]
@@ -85,7 +85,7 @@ Full current-state and target-state diagrams: [docs/diagrams/architecture.md](do
 - [x] **6. Kafka + transactional outbox**
 - [x] **7. Analytics + notification consumers**
 - [x] **8. Retry handling, idempotency, dead-letter queues**
-- [ ] 9. Dashboards + derived summaries *(in progress: monthly summaries with goal progress done, dashboard next)*
+- [x] **9. Dashboards + derived summaries**
 - [ ] 10. Observability, benchmarking, failure testing, deployment automation
 
 ## Getting started
@@ -354,6 +354,38 @@ curl http://localhost:8080/notifications?unread=true -H "Authorization: Bearer $
 curl -X POST http://localhost:8080/notifications/<id>/read -H "Authorization: Bearer $TOKEN"
 ```
 
+### Dashboard
+
+The home screen in one call: every habit with today's value, its goal and
+streak, this week and this month, plus the unread notification count.
+
+| Method | Path | Query | Responses |
+|---|---|---|---|
+| `GET` | `/dashboard` | `?today=YYYY-MM-DD` (required) | `200` `{today, unread_notifications, habits}` · `400` |
+
+- **Every habit, sorted by name** like `GET /habits`. No paging.
+- **`today` follows the streak rule:** the user's local date, within one day
+  of the server's UTC date.
+- **Two kinds of numbers.** `today`, `goal` and `streak` are read live, so
+  they reflect a write immediately. `week` and `month` come from the
+  analytics worker, like `/weekly` and `/monthly`, so they can lag a write
+  by about a second.
+- **`days_so_far`** is today's day of the month: `days_met / days_so_far`
+  is the rate so far this month.
+- **A fixed number of database queries** (7), however many habits. A streak
+  longer than 60 days costs one more query for that habit.
+
+```bash
+curl "http://localhost:8080/dashboard?today=2026-12-30" -H "Authorization: Bearer $TOKEN"
+# {"today":"2026-12-30","unread_notifications":1,"habits":[
+#  {"id":"<habit-id>","name":"Pushups","category":{"id":"<category-id>","name":"Fitness"},
+#   "metric_kind":"count","unit":"reps","today":{"value":6,"done":true},
+#   "goal":{"comparison":"at_least","target":5},"streak":{"current":4},
+#   "week":{"week_start":"2026-12-28","days_logged":3,"total":18,"average":6},
+#   "month":{"month":"2026-12","days_in_month":31,"days_so_far":30,"days_logged":4,
+#            "days_met":4,"total":23,"average":5.75}}]}
+```
+
 ## Events
 
 Saving, replacing or deleting an entry, deleting a habit, and setting or
@@ -434,6 +466,7 @@ internal/
   goals/               # daily goals, streaks computed on read
   analytics/           # event projector (worker) + weekly summary API
   notifications/       # streak-milestone projector (worker) + notifications API
+  dashboard/           # home screen: combines the modules above, owns no tables
   platform/
     db/                # Postgres connection pool
     httpjson/          # shared JSON request/response helpers

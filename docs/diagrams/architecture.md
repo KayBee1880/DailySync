@@ -19,6 +19,7 @@ flowchart TB
         GoalsPkg["internal/goals<br/>daily goals, streaks (computed on read)"]
         AnalyticsPkg["internal/analytics<br/>weekly summaries (read side)"]
         NotificationsPkg["internal/notifications<br/>streak notifications (read side)"]
+        DashboardPkg["internal/dashboard<br/>home screen, owns no tables"]
         JSONPkg["internal/platform/httpjson<br/>JSON request/response helpers"]
         DBPkg["internal/platform/db<br/>connection pool"]
     end
@@ -37,6 +38,11 @@ flowchart TB
     Router --> GoalsPkg
     Router --> AnalyticsPkg
     Router --> NotificationsPkg
+    Router --> DashboardPkg
+    DashboardPkg -->|batched reads<br/>via Go interfaces| LifestylePkg
+    DashboardPkg --> GoalsPkg
+    DashboardPkg --> AnalyticsPkg
+    DashboardPkg --> NotificationsPkg
     AuthPkg --> JSONPkg
     AuthPkg --> DBPkg
     LifestylePkg -.userID from request context.-> AuthPkg
@@ -120,12 +126,20 @@ month for that habit. Each event recounts from what analytics has stored,
 so goal events and entry events can arrive in either order and still give
 the same numbers. The API serves them at `GET /habits/{id}/monthly`.
 
+**Dashboard (Milestone 9b):** `GET /dashboard` returns the home screen in
+one call: every habit with today's value, its goal, streak, this week and
+this month, plus the unread notification count. `internal/dashboard` owns no
+tables; it calls one batched method on each module, so a page costs the
+same 7 queries for 3 habits or 20. Streaks are still computed on read, from
+one query for the last 60 entries of every habit. The week and month come
+from the analytics worker, so they can lag a write by about a second.
+
 ## Target — Event-Driven
 
 The outbox and relay have existed since Milestone 6, both workers since
 Milestone 7, dead-letter topics and ordered replays since Milestone 8, and
-goal events since Milestone 9a. Next come the dashboard (Milestone 9b) and
-observability (Milestone 10).
+goal events since Milestone 9a, and the dashboard since Milestone 9b. Next
+is observability (Milestone 10).
 The outbox
 guarantees an event is published if and only if its database transaction
 actually committed, avoiding the dual-write problem of publishing directly
