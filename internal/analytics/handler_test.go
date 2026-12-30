@@ -64,3 +64,37 @@ func TestWeeklyResponseShape(t *testing.T) {
 		t.Fatalf("body =\n%s\nwant\n%s", raw, want)
 	}
 }
+
+func TestGetMonthlyRequiresAuthenticatedUser(t *testing.T) {
+	rec := httptest.NewRecorder()
+	(&Handler{}).GetMonthly(rec, httptest.NewRequest(http.MethodGet, "/habits/x/monthly", nil))
+
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("status = %d; want 401 when no user is in the request context", rec.Code)
+	}
+}
+
+func TestMonthlyResponseShape(t *testing.T) {
+	average := "6.50"
+	resp := toMonthlyResponse(MonthlySummary{
+		HabitID: someHabitID,
+		From:    month(t, "2027-01"),
+		To:      month(t, "2027-02"),
+		Months: []Month{
+			{Start: month(t, "2027-01"), DaysLogged: 2, DaysMet: 1, Total: "13.00", Average: &average},
+			{Start: month(t, "2027-02"), Total: "0"},
+		},
+	})
+
+	raw, err := json.Marshal(resp)
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+
+	want := `{"habit_id":"` + someHabitID + `","from":"2027-01","to":"2027-02","months":[` +
+		`{"month":"2027-01","days_in_month":31,"days_logged":2,"days_met":1,"total":13,"average":6.5},` +
+		`{"month":"2027-02","days_in_month":28,"days_logged":0,"days_met":0,"total":0,"average":null}]}`
+	if string(raw) != want {
+		t.Fatalf("body =\n%s\nwant\n%s", raw, want)
+	}
+}

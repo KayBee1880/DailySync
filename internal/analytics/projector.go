@@ -13,6 +13,7 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"dailysync/internal/goals"
 	"dailysync/internal/lifestyle"
 	"dailysync/internal/platform/failure"
 	"dailysync/internal/platform/outbox"
@@ -31,15 +32,19 @@ const (
 	setDay changeKind = iota + 1
 	removeDay
 	removeHabit
+	setGoal
+	clearGoal
 )
 
 type change struct {
-	kind     changeKind
-	sequence int64
-	userID   string
-	habitID  string
-	day      time.Time
-	value    string
+	kind       changeKind
+	sequence   int64
+	userID     string
+	habitID    string
+	day        time.Time
+	value      string
+	comparison goals.Comparison
+	target     string
 }
 
 type outcome int
@@ -116,8 +121,11 @@ func apply(ctx context.Context, tx pgx.Tx, c change) (outcome, error) {
 		return habitGone, nil
 	}
 
-	if c.kind == removeHabit {
+	switch c.kind {
+	case removeHabit:
 		return applied, deleteHabit(ctx, tx, c)
+	case setGoal, clearGoal:
+		return applyGoal(ctx, tx, c)
 	}
 
 	newest, err := claimDay(ctx, tx, c)
@@ -136,6 +144,18 @@ func apply(ctx context.Context, tx pgx.Tx, c change) (outcome, error) {
 	}
 
 	return 0, fmt.Errorf("unknown change kind %d", c.kind)
+}
+
+func applyGoal(ctx context.Context, tx pgx.Tx, c change) (outcome, error) {
+	newest, err := claimGoal(ctx, tx, c)
+	if err != nil {
+		return 0, err
+	}
+	if !newest {
+		return stale, nil
+	}
+
+	return applied, rebuildMonths(ctx, tx, c.habitID, nil)
 }
 
 func changeFor(ev outbox.Received) (*change, error) {
@@ -175,6 +195,32 @@ func decodeChange(ev outbox.Received) (*change, error) {
 			return nil, errors.New("user_id or habit_id is missing")
 		}
 		return &change{kind: removeHabit, userID: d.UserID, habitID: d.HabitID}, nil
+
+	case goals.EventGoalSet:
+		var d goals.GoalSet
+		if err := json.Unmarshal(ev.Data, &d); err != nil {
+			return nil, fmt.Errorf("decode data: %w", err)
+		}
+		if d.UserID == "" || d.HabitID == "" {
+			return nil, errors.New("user_id or habit_id is missing")
+		}
+		if d.Comparison != goals.AtLeast && d.Comparison != goals.AtMost {
+			return nil, fmt.Errorf("comparison %q is not at_least or at_most", d.Comparison)
+		}
+		if d.Target == "" {
+			return nil, errors.New("target is missing")
+		}
+		return &change{kind: setGoal, userID: d.UserID, habitID: d.HabitID, comparison: d.Comparison, target: d.Target.String()}, nil
+
+	case goals.EventGoalCleared:
+		var d goals.GoalCleared
+		if err := json.Unmarshal(ev.Data, &d); err != nil {
+			return nil, fmt.Errorf("decode data: %w", err)
+		}
+		if d.UserID == "" || d.HabitID == "" {
+			return nil, errors.New("user_id or habit_id is missing")
+		}
+		return &change{kind: clearGoal, userID: d.UserID, habitID: d.HabitID}, nil
 	}
 
 	return nil, nil

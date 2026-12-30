@@ -10,6 +10,7 @@ import (
 
 	"github.com/jackc/pgx/v5/pgconn"
 
+	"dailysync/internal/goals"
 	"dailysync/internal/lifestyle"
 	"dailysync/internal/platform/failure"
 	"dailysync/internal/platform/outbox"
@@ -74,6 +75,49 @@ func TestChangeForCarriesTheSequence(t *testing.T) {
 		if c.sequence != 41 {
 			t.Fatalf("%s: sequence = %d; want 41 from the envelope", eventType, c.sequence)
 		}
+	}
+}
+
+func TestChangeForGoalEvents(t *testing.T) {
+	ev := received(t, goals.EventGoalSet, goals.GoalSet{
+		UserID: someUserID, HabitID: someHabitID, Comparison: goals.AtMost, Target: "2.5",
+	})
+	ev.Sequence = 7
+
+	c, err := changeFor(ev)
+	if err != nil {
+		t.Fatalf("goal set: changeFor: %v", err)
+	}
+	if c.kind != setGoal || c.habitID != someHabitID || c.comparison != goals.AtMost || c.target != "2.5" || c.sequence != 7 {
+		t.Fatalf("goal set: change = %+v; want setGoal at_most 2.5 at sequence 7", c)
+	}
+
+	c, err = changeFor(received(t, goals.EventGoalCleared, goals.GoalCleared{UserID: someUserID, HabitID: someHabitID}))
+	if err != nil || c.kind != clearGoal || c.habitID != someHabitID {
+		t.Fatalf("goal cleared: change = %+v, err = %v; want clearGoal", c, err)
+	}
+}
+
+func TestChangeForRejectsBadGoalData(t *testing.T) {
+	cases := map[string]outbox.Received{
+		"bad comparison": received(t, goals.EventGoalSet, goals.GoalSet{
+			UserID: someUserID, HabitID: someHabitID, Comparison: "exactly", Target: "1",
+		}),
+		"no target": received(t, goals.EventGoalSet, map[string]string{
+			"user_id": someUserID, "habit_id": someHabitID, "comparison": "at_least",
+		}),
+		"set without habit": received(t, goals.EventGoalSet, goals.GoalSet{
+			UserID: someUserID, Comparison: goals.AtLeast, Target: "1",
+		}),
+		"cleared without user": received(t, goals.EventGoalCleared, goals.GoalCleared{HabitID: someHabitID}),
+	}
+
+	for name, ev := range cases {
+		t.Run(name, func(t *testing.T) {
+			if c, err := changeFor(ev); err == nil {
+				t.Fatalf("changeFor = %+v; want an error", c)
+			}
+		})
 	}
 }
 
