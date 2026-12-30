@@ -28,6 +28,8 @@ flowchart TB
     Kafka[["Kafka<br/>dailysync.entries"]]
     Worker["cmd/analytics-worker<br/>(separate process)"]
     NotifyWorker["cmd/notification-worker<br/>(separate process)"]
+    DLQs[["Dead-letter topics<br/>one per consumer"]]
+    DLQTool["cmd/dlq<br/>list, replay"]
 
     Client -->|REST/JSON + Bearer token| Router
     Router --> AuthPkg
@@ -54,6 +56,10 @@ flowchart TB
     Kafka -->|second consumer group| NotifyWorker
     NotifyWorker -->|streaks via goals' code| GoalsPkg
     NotifyWorker -->|dedupe + award milestones| PG
+    Worker -.events that can't be processed.-> DLQs
+    NotifyWorker -.events that can't be processed.-> DLQs
+    DLQTool -->|read| DLQs
+    DLQTool -->|replay| Kafka
 ```
 
 Protected routes are wrapped in `auth.RequireAuth`, which resolves the Bearer
@@ -89,11 +95,22 @@ notification, once per unbroken run. It gets streaks by calling goals' code
 in-process, never goals' tables. The API lists them at `GET /notifications`
 and marks them read at `POST /notifications/{id}/read`.
 
-## Target — Event-Driven (Milestone 8+)
+**Failures (Milestone 8a):** a worker never drops an event and never retries
+one forever.
+- **Bad data** goes straight to that worker's dead-letter topic.
+- **Any other error** is retried with exponential backoff, and dead-lettered
+  after 5 attempts, but only while the database is reachable. During an
+  outage the worker waits and counts nothing.
 
-The outbox and relay have existed since Milestone 6, and both workers since
-Milestone 7. Next, in Milestone 8, come retry limits with a dead-letter
-topic. The outbox
+`cmd/dlq` lists dead letters and replays them back into `dailysync.entries`
+after a fix. The other worker skips a replayed event it has already handled.
+
+## Target — Event-Driven (Milestone 8b+)
+
+The outbox and relay have existed since Milestone 6, both workers since
+Milestone 7, and dead-letter topics since Milestone 8a. Next, in Milestone
+8b, come sequence numbers, so a replayed event can never undo a later change.
+The outbox
 guarantees an event is published if and only if its database transaction
 actually committed, avoiding the dual-write problem of publishing directly
 from the request path.
@@ -116,7 +133,7 @@ flowchart TB
 
     AnalyticsWorker["Analytics worker<br/>weekly summaries"]
     NotificationWorker["Notification worker<br/>streak milestones, reminders later"]
-    DLQ[["Dead-letter topic"]]
+    DLQ[["Dead-letter topic per consumer"]]
 
     Client -->|REST/JSON| Router
     Router --> AuthPkg & LifestylePkg & GoalsPkg

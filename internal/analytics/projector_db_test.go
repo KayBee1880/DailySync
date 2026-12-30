@@ -13,6 +13,7 @@ import (
 
 	"dailysync/internal/lifestyle"
 	"dailysync/internal/platform/db"
+	"dailysync/internal/platform/failure"
 	"dailysync/internal/platform/outbox"
 )
 
@@ -191,14 +192,25 @@ func TestProjectorRemovesADeletedHabit(t *testing.T) {
 	}
 }
 
-func TestProjectorSkipsEventsTheDatabaseRejects(t *testing.T) {
+func TestProjectorReportsEventsTheDatabaseRejectsAsPermanent(t *testing.T) {
 	f := newDBFixture(t)
 
 	bad := f.event(lifestyle.EventEntryLogged, lifestyle.EntryLogged{
 		UserID: f.userID, HabitID: "not-a-uuid", Date: "2026-12-21", Value: "1",
 	})
 
-	if err := f.p.Handle(context.Background(), bad); err != nil {
-		t.Fatalf("Handle: %v; a permanently bad event must be skipped, not retried forever", err)
+	err := f.p.Handle(context.Background(), bad)
+	if !failure.IsPermanent(err) {
+		t.Fatalf("Handle: %v; want a permanent error, so the event is dead-lettered instead of retried", err)
+	}
+
+	var processed int
+	if err := f.pool.QueryRow(context.Background(),
+		`SELECT count(*) FROM processed_events WHERE consumer = $1 AND event_id::text = $2`, consumerName, f.eventIDs[0],
+	).Scan(&processed); err != nil {
+		t.Fatalf("count processed: %v", err)
+	}
+	if processed != 0 {
+		t.Fatal("the rejected event was recorded as processed; a replay after a fix would be skipped as a duplicate")
 	}
 }

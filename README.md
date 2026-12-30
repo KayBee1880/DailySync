@@ -42,7 +42,9 @@ A Go API service (`cmd/api`) with internal packages split by domain, one
 Postgres database, a separate outbox relay (`cmd/outbox-relay`) that
 publishes events to Kafka, and two workers that consume them independently:
 analytics (`cmd/analytics-worker`) and notifications
-(`cmd/notification-worker`). The API never talks to Kafka directly.
+(`cmd/notification-worker`). An event a worker can't process goes to that
+worker's dead-letter topic, and `cmd/dlq` lists and replays them. The API
+never talks to Kafka directly.
 
 ```mermaid
 flowchart LR
@@ -54,6 +56,8 @@ flowchart LR
     Worker -->|weekly summaries| PG
     Kafka -->|events| Notify["Notification worker"]
     Notify -->|streak notifications| PG
+    Worker -.failed events.-> DLQ[["Dead-letter topics"]]
+    Notify -.failed events.-> DLQ
 ```
 
 Full current-state and target-state diagrams: [docs/diagrams/architecture.md](docs/diagrams/architecture.md).
@@ -79,7 +83,7 @@ Full current-state and target-state diagrams: [docs/diagrams/architecture.md](do
 - [x] **5. Goals + streak calculation**
 - [x] **6. Kafka + transactional outbox**
 - [x] **7. Analytics + notification consumers**
-- [ ] 8. Retry handling, idempotency, dead-letter queues *(next)*
+- [ ] 8. Retry handling, idempotency, dead-letter queues *(in progress: retries and dead-letter topics done, order-safe replays next)*
 - [ ] 9. Dashboards + derived summaries
 - [ ] 10. Observability, benchmarking, failure testing, deployment automation
 
@@ -109,6 +113,14 @@ relay and the workers. The API works without Kafka, the relay or the
 workers: events wait in the outbox until they can be published, and weekly
 summaries and notifications catch up when the workers return. For the API alone, `docker compose up -d
 postgres` is enough.
+
+Events a worker couldn't process are kept in a dead-letter topic per worker.
+To see them, and to send them back once the cause is fixed:
+
+```bash
+go run ./cmd/dlq list -consumer analytics
+go run ./cmd/dlq replay -consumer analytics
+```
 
 Tests: `go test ./...` needs nothing running. The analytics and
 notifications database tests are skipped unless `DAILYSYNC_TEST_DATABASE_URL` points at a migrated
@@ -334,6 +346,15 @@ to the Kafka topic **`dailysync.entries`** (3 partitions):
   its update, and re-reading the whole topic changes nothing.
 - **Two independent consumers.** The analytics and notification workers are
   separate consumer groups: each reads every event, at its own pace.
+- **Failures are kept, not dropped.** An event with bad data goes straight
+  to that worker's dead-letter topic (`dailysync.analytics.dlq`,
+  `dailysync.notifications.dlq`). Any other error is retried with
+  exponential backoff (1s, 2s, 4s, 8s), then dead-lettered after 5 attempts.
+  While the database is unreachable, the worker waits without counting
+  attempts, so an outage never fills the dead-letter topic. Each dead letter
+  keeps the original message, plus headers saying where it came from and
+  why it failed. `cmd/dlq replay` sends dead letters back to
+  `dailysync.entries`.
 - **No free text.** Entry notes are never included.
 
 Message value:
@@ -365,6 +386,7 @@ cmd/api/              # entry point — thin wiring only
 cmd/outbox-relay/     # publishes outbox events to Kafka (separate process)
 cmd/analytics-worker/ # consumes events into weekly summaries (separate process)
 cmd/notification-worker/ # consumes events into streak notifications (separate process)
+cmd/dlq/              # lists and replays dead-lettered events (command-line tool)
 internal/
   auth/                # accounts, sessions, RequireAuth middleware
   lifestyle/           # categories, habits, daily entries
@@ -376,7 +398,8 @@ internal/
     httpjson/          # shared JSON request/response helpers
     httpserver/        # route table, health check
     outbox/            # transactional outbox: enqueue + relay loop
-    kafka/             # Kafka client, topic setup, publisher, consumer loop
+    kafka/             # Kafka client, topic setup, publisher, consumer loop, dead letters
+    failure/           # marks errors that retrying can't fix
 migrations/            # SQL schema migrations (golang-migrate)
 docs/
   adr/                 # Architecture Decision Records

@@ -14,10 +14,16 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"dailysync/internal/lifestyle"
+	"dailysync/internal/platform/failure"
 	"dailysync/internal/platform/outbox"
 )
 
-const consumerName = "analytics"
+const (
+	ConsumerGroup   = "dailysync-analytics"
+	DeadLetterTopic = "dailysync.analytics.dlq"
+
+	consumerName = "analytics"
+)
 
 type changeKind int
 
@@ -47,14 +53,12 @@ func NewProjector(pool *pgxpool.Pool) *Projector {
 func (p *Projector) Handle(ctx context.Context, value []byte) error {
 	ev, err := outbox.ParseEnvelope(value)
 	if err != nil {
-		log.Printf("analytics: skipping unreadable event: %v", err)
-		return nil
+		return failure.Permanent(fmt.Errorf("analytics: unreadable event: %w", err))
 	}
 
 	c, err := changeFor(ev)
 	if err != nil {
-		log.Printf("analytics: skipping %s %s: %v", ev.EventType, ev.EventID, err)
-		return nil
+		return failure.Permanent(fmt.Errorf("analytics: %s %s: %w", ev.EventType, ev.EventID, err))
 	}
 	if c == nil {
 		return nil
@@ -73,8 +77,7 @@ func (p *Projector) Handle(ctx context.Context, value []byte) error {
 
 	switch {
 	case isPermanent(err):
-		log.Printf("analytics: skipping %s %s, rejected by the database: %v", ev.EventType, ev.EventID, err)
-		return nil
+		return failure.Permanent(fmt.Errorf("analytics: %s %s, rejected by the database: %w", ev.EventType, ev.EventID, err))
 	case err != nil:
 		return fmt.Errorf("analytics: %s %s: %w", ev.EventType, ev.EventID, err)
 	case applied:
