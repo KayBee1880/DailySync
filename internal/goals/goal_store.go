@@ -70,6 +70,32 @@ func (s *store) getGoal(ctx context.Context, userID, habitID string) (Goal, erro
 	return g, nil
 }
 
+func (s *store) listGoals(ctx context.Context, userID string, habitIDs []string) (map[string]Goal, error) {
+	rows, err := s.pool.Query(ctx,
+		`SELECT `+goalColumns+` FROM goals WHERE user_id = $1 AND habit_id = ANY($2::uuid[])`,
+		userID, habitIDs,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("goals: select goals: %w", err)
+	}
+
+	list, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (Goal, error) {
+		var g Goal
+		err := row.Scan(&g.HabitID, &g.Comparison, &g.Target, &g.CreatedAt, &g.UpdatedAt)
+		return g, err
+	})
+	if err != nil {
+		return nil, fmt.Errorf("goals: scan goals: %w", err)
+	}
+
+	goals := make(map[string]Goal, len(list))
+	for _, g := range list {
+		goals[g.HabitID] = g
+	}
+
+	return goals, nil
+}
+
 func (s *store) deleteGoal(ctx context.Context, userID, habitID string) error {
 	return pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
 		tag, err := tx.Exec(ctx,

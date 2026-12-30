@@ -51,6 +51,25 @@ func (f *fakeHabits) RecentEntries(ctx context.Context, userID, habitID string, 
 	return out, nil
 }
 
+func (f *fakeHabits) RecentEntriesForHabits(ctx context.Context, userID string, habitIDs []string, upTo time.Time, limit int) (map[string][]lifestyle.Entry, error) {
+	f.entriesCalls++
+
+	out := make(map[string][]lifestyle.Entry)
+	for _, id := range habitIDs {
+		for _, e := range f.entries {
+			if e.HabitID != id || e.Date.After(upTo) {
+				continue
+			}
+			out[id] = append(out[id], e)
+			if len(out[id]) == limit {
+				break
+			}
+		}
+	}
+
+	return out, nil
+}
+
 type logged struct {
 	daysAgo int
 	value   string

@@ -23,6 +23,7 @@ func (e *ValidationError) Error() string {
 type HabitSource interface {
 	GetHabit(ctx context.Context, userID, habitID string) (lifestyle.Habit, error)
 	RecentEntries(ctx context.Context, userID, habitID string, upTo time.Time, limit int) ([]lifestyle.Entry, error)
+	RecentEntriesForHabits(ctx context.Context, userID string, habitIDs []string, upTo time.Time, limit int) (map[string][]lifestyle.Entry, error)
 }
 
 type Service struct {

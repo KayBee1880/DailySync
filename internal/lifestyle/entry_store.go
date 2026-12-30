@@ -96,6 +96,39 @@ func (s *store) listRecentEntries(ctx context.Context, userID, habitID string, u
 	return entries, nil
 }
 
+func (s *store) listRecentEntriesForHabits(ctx context.Context, userID string, habitIDs []string, upTo time.Time, limit int) (map[string][]Entry, error) {
+	rows, err := s.pool.Query(ctx,
+		`SELECT e.*
+		 FROM unnest($2::uuid[]) AS h(id)
+		 CROSS JOIN LATERAL (
+		     SELECT `+entryColumns+`
+		     FROM entries
+		     WHERE user_id = $1 AND habit_id = h.id AND entry_date <= $3
+		     ORDER BY entry_date DESC
+		     LIMIT $4
+		 ) e
+		 ORDER BY e.habit_id, e.entry_date DESC`,
+		userID, habitIDs, upTo, limit,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("lifestyle: select recent entries for habits: %w", err)
+	}
+
+	entries, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (Entry, error) {
+		return scanEntry(row)
+	})
+	if err != nil {
+		return nil, fmt.Errorf("lifestyle: scan recent entries for habits: %w", err)
+	}
+
+	byHabit := make(map[string][]Entry, len(habitIDs))
+	for _, e := range entries {
+		byHabit[e.HabitID] = append(byHabit[e.HabitID], e)
+	}
+
+	return byHabit, nil
+}
+
 func (s *store) listEntriesForDay(ctx context.Context, userID string, day time.Time) ([]DayEntry, error) {
 	rows, err := s.pool.Query(ctx,
 		`SELECT e.id, e.habit_id, e.entry_date, e.value::text, e.note, e.created_at, e.updated_at,
