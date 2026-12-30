@@ -51,6 +51,34 @@ func markProcessed(ctx context.Context, tx pgx.Tx, consumer, eventID string) (bo
 	return tag.RowsAffected() == 1, nil
 }
 
+func habitDeleted(ctx context.Context, tx pgx.Tx, habitID string) (bool, error) {
+	var deleted bool
+	if err := tx.QueryRow(ctx,
+		`SELECT EXISTS (SELECT 1 FROM analytics_deleted_habits WHERE habit_id = $1)`,
+		habitID,
+	).Scan(&deleted); err != nil {
+		return false, fmt.Errorf("check deleted habit: %w", err)
+	}
+
+	return deleted, nil
+}
+
+func claimDay(ctx context.Context, tx pgx.Tx, c change) (bool, error) {
+	tag, err := tx.Exec(ctx,
+		`INSERT INTO analytics_day_versions (habit_id, entry_date, sequence)
+		 VALUES ($1, $2, $3)
+		 ON CONFLICT (habit_id, entry_date) DO UPDATE
+		 SET sequence = EXCLUDED.sequence, updated_at = now()
+		 WHERE analytics_day_versions.sequence <= EXCLUDED.sequence`,
+		c.habitID, c.day, c.sequence,
+	)
+	if err != nil {
+		return false, fmt.Errorf("claim day version: %w", err)
+	}
+
+	return tag.RowsAffected() == 1, nil
+}
+
 func upsertDay(ctx context.Context, tx pgx.Tx, c change) error {
 	if _, err := tx.Exec(ctx,
 		`INSERT INTO analytics_daily_values (habit_id, entry_date, user_id, value)
@@ -77,6 +105,15 @@ func deleteDay(ctx context.Context, tx pgx.Tx, c change) error {
 }
 
 func deleteHabit(ctx context.Context, tx pgx.Tx, c change) error {
+	if _, err := tx.Exec(ctx,
+		`INSERT INTO analytics_deleted_habits (habit_id, sequence) VALUES ($1, $2) ON CONFLICT DO NOTHING`,
+		c.habitID, c.sequence,
+	); err != nil {
+		return fmt.Errorf("record deleted habit: %w", err)
+	}
+	if _, err := tx.Exec(ctx, `DELETE FROM analytics_day_versions WHERE habit_id = $1`, c.habitID); err != nil {
+		return fmt.Errorf("delete habit day versions: %w", err)
+	}
 	if _, err := tx.Exec(ctx, `DELETE FROM analytics_daily_values WHERE habit_id = $1`, c.habitID); err != nil {
 		return fmt.Errorf("delete habit daily values: %w", err)
 	}

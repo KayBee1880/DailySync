@@ -34,12 +34,22 @@ const (
 )
 
 type change struct {
-	kind    changeKind
-	userID  string
-	habitID string
-	day     time.Time
-	value   string
+	kind     changeKind
+	sequence int64
+	userID   string
+	habitID  string
+	day      time.Time
+	value    string
 }
+
+type outcome int
+
+const (
+	applied outcome = iota + 1
+	stale
+	habitGone
+	duplicate
+)
 
 type Projector struct {
 	pool     *pgxpool.Pool
@@ -64,15 +74,19 @@ func (p *Projector) Handle(ctx context.Context, value []byte) error {
 		return nil
 	}
 
-	var applied bool
+	var result outcome
 	err = pgx.BeginFunc(ctx, p.pool, func(tx pgx.Tx) error {
 		first, err := markProcessed(ctx, tx, p.consumer, ev.EventID)
-		if err != nil || !first {
+		if err != nil {
 			return err
 		}
+		if !first {
+			result = duplicate
+			return nil
+		}
 
-		applied = true
-		return apply(ctx, tx, *c)
+		result, err = apply(ctx, tx, *c)
+		return err
 	})
 
 	switch {
@@ -80,8 +94,12 @@ func (p *Projector) Handle(ctx context.Context, value []byte) error {
 		return failure.Permanent(fmt.Errorf("analytics: %s %s, rejected by the database: %w", ev.EventType, ev.EventID, err))
 	case err != nil:
 		return fmt.Errorf("analytics: %s %s: %w", ev.EventType, ev.EventID, err)
-	case applied:
-		log.Printf("analytics: applied %s %s", ev.EventType, ev.EventID)
+	case result == applied:
+		log.Printf("analytics: applied %s %s (sequence %d)", ev.EventType, ev.EventID, ev.Sequence)
+	case result == stale:
+		log.Printf("analytics: skipped stale %s %s (sequence %d), a newer change already applies", ev.EventType, ev.EventID, ev.Sequence)
+	case result == habitGone:
+		log.Printf("analytics: skipped %s %s (sequence %d), the habit was deleted", ev.EventType, ev.EventID, ev.Sequence)
 	default:
 		log.Printf("analytics: skipped duplicate %s %s", ev.EventType, ev.EventID)
 	}
@@ -89,20 +107,47 @@ func (p *Projector) Handle(ctx context.Context, value []byte) error {
 	return nil
 }
 
-func apply(ctx context.Context, tx pgx.Tx, c change) error {
-	switch c.kind {
-	case setDay:
-		return upsertDay(ctx, tx, c)
-	case removeDay:
-		return deleteDay(ctx, tx, c)
-	case removeHabit:
-		return deleteHabit(ctx, tx, c)
+func apply(ctx context.Context, tx pgx.Tx, c change) (outcome, error) {
+	gone, err := habitDeleted(ctx, tx, c.habitID)
+	if err != nil {
+		return 0, err
+	}
+	if gone {
+		return habitGone, nil
 	}
 
-	return fmt.Errorf("unknown change kind %d", c.kind)
+	if c.kind == removeHabit {
+		return applied, deleteHabit(ctx, tx, c)
+	}
+
+	newest, err := claimDay(ctx, tx, c)
+	if err != nil {
+		return 0, err
+	}
+	if !newest {
+		return stale, nil
+	}
+
+	switch c.kind {
+	case setDay:
+		return applied, upsertDay(ctx, tx, c)
+	case removeDay:
+		return applied, deleteDay(ctx, tx, c)
+	}
+
+	return 0, fmt.Errorf("unknown change kind %d", c.kind)
 }
 
 func changeFor(ev outbox.Received) (*change, error) {
+	c, err := decodeChange(ev)
+	if c != nil {
+		c.sequence = ev.Sequence
+	}
+
+	return c, err
+}
+
+func decodeChange(ev outbox.Received) (*change, error) {
 	switch ev.EventType {
 	case lifestyle.EventEntryLogged:
 		var d lifestyle.EntryLogged

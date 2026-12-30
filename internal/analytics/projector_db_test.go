@@ -23,6 +23,7 @@ type dbFixture struct {
 	p        *Projector
 	userID   string
 	habitID  string
+	sequence int64
 	eventIDs []string
 }
 
@@ -47,6 +48,8 @@ func newDBFixture(t *testing.T) *dbFixture {
 		ctx := context.Background()
 		pool.Exec(ctx, `DELETE FROM analytics_daily_values WHERE habit_id = $1`, f.habitID)
 		pool.Exec(ctx, `DELETE FROM analytics_weekly_summaries WHERE habit_id = $1`, f.habitID)
+		pool.Exec(ctx, `DELETE FROM analytics_day_versions WHERE habit_id = $1`, f.habitID)
+		pool.Exec(ctx, `DELETE FROM analytics_deleted_habits WHERE habit_id = $1`, f.habitID)
 		pool.Exec(ctx, `DELETE FROM processed_events WHERE consumer = $1 AND event_id::text = ANY($2)`, consumerName, f.eventIDs)
 		pool.Close()
 	})
@@ -67,7 +70,18 @@ func newUUID(t *testing.T) string {
 	return fmt.Sprintf("%x-%x-%x-%x-%x", b[0:4], b[4:6], b[6:8], b[8:10], b[10:16])
 }
 
+func (f *dbFixture) next() int64 {
+	f.sequence++
+	return f.sequence
+}
+
 func (f *dbFixture) event(eventType string, data any) []byte {
+	f.t.Helper()
+
+	return f.eventAt(f.next(), eventType, data)
+}
+
+func (f *dbFixture) eventAt(sequence int64, eventType string, data any) []byte {
 	f.t.Helper()
 
 	payload, err := json.Marshal(data)
@@ -78,7 +92,7 @@ func (f *dbFixture) event(eventType string, data any) []byte {
 	id := newUUID(f.t)
 	f.eventIDs = append(f.eventIDs, id)
 
-	value, err := outbox.Envelope(outbox.Event{EventID: id, EventType: eventType, Payload: payload, CreatedAt: time.Now()})
+	value, err := outbox.Envelope(outbox.Event{ID: sequence, EventID: id, EventType: eventType, Payload: payload, CreatedAt: time.Now()})
 	if err != nil {
 		f.t.Fatalf("envelope: %v", err)
 	}
@@ -87,7 +101,11 @@ func (f *dbFixture) event(eventType string, data any) []byte {
 }
 
 func (f *dbFixture) logged(day, value string) []byte {
-	return f.event(lifestyle.EventEntryLogged, lifestyle.EntryLogged{
+	return f.loggedAt(f.next(), day, value)
+}
+
+func (f *dbFixture) loggedAt(sequence int64, day, value string) []byte {
+	return f.eventAt(sequence, lifestyle.EventEntryLogged, lifestyle.EntryLogged{
 		UserID: f.userID, HabitID: f.habitID, EntryID: newUUID(f.t), MetricKind: lifestyle.MetricCount,
 		Date: day, Value: json.Number(value), Created: true,
 	})
@@ -105,6 +123,29 @@ func (f *dbFixture) handle(value []byte) {
 	if err := f.p.Handle(context.Background(), value); err != nil {
 		f.t.Fatalf("Handle: %v", err)
 	}
+}
+
+func (f *dbFixture) habitDeleted() []byte {
+	return f.event(lifestyle.EventHabitDeleted, lifestyle.HabitDeleted{UserID: f.userID, HabitID: f.habitID})
+}
+
+func (f *dbFixture) count(query string, args ...any) int {
+	f.t.Helper()
+
+	var n int
+	if err := f.pool.QueryRow(context.Background(), query, args...).Scan(&n); err != nil {
+		f.t.Fatalf("count: %v", err)
+	}
+
+	return n
+}
+
+func (f *dbFixture) dailyValues() int {
+	return f.count(`SELECT count(*) FROM analytics_daily_values WHERE habit_id = $1`, f.habitID)
+}
+
+func (f *dbFixture) processed(eventID string) bool {
+	return f.count(`SELECT count(*) FROM processed_events WHERE consumer = $1 AND event_id::text = $2`, consumerName, eventID) == 1
 }
 
 func (f *dbFixture) weeks(from, to string) []Week {
@@ -175,21 +216,85 @@ func TestProjectorRemovesADeletedHabit(t *testing.T) {
 
 	f.handle(f.logged("2026-12-21", "3"))
 	f.handle(f.logged("2026-12-29", "4"))
-	f.handle(f.event(lifestyle.EventHabitDeleted, lifestyle.HabitDeleted{UserID: f.userID, HabitID: f.habitID}))
+	f.handle(f.habitDeleted())
 
 	if weeks := f.weeks("2026-12-21", "2026-12-28"); len(weeks) != 0 {
 		t.Fatalf("deleted habit still has %d weekly summaries", len(weeks))
 	}
-
-	var days int
-	if err := f.pool.QueryRow(context.Background(),
-		`SELECT count(*) FROM analytics_daily_values WHERE habit_id = $1`, f.habitID,
-	).Scan(&days); err != nil {
-		t.Fatalf("count: %v", err)
-	}
-	if days != 0 {
+	if days := f.dailyValues(); days != 0 {
 		t.Fatalf("deleted habit still has %d daily values", days)
 	}
+}
+
+func TestProjectorSkipsAReplayOlderThanADelete(t *testing.T) {
+	f := newDBFixture(t)
+
+	deadLettered := f.logged("2026-12-21", "5")
+	deadLetteredID := f.eventIDs[len(f.eventIDs)-1]
+	f.handle(f.deleted("2026-12-21"))
+	f.handle(deadLettered)
+
+	if days := f.dailyValues(); days != 0 {
+		t.Fatalf("the replayed entry brought back %d deleted day(s)", days)
+	}
+	if weeks := f.weeks("2026-12-21", "2026-12-21"); len(weeks) != 0 {
+		t.Fatalf("the replayed entry brought back the deleted week: %+v", weeks)
+	}
+	if !f.processed(deadLetteredID) {
+		t.Fatal("the stale event was not recorded as processed; every later replay would check it again")
+	}
+}
+
+func TestProjectorSkipsAReplayOlderThanTheCurrentValue(t *testing.T) {
+	f := newDBFixture(t)
+
+	deadLettered := f.logged("2026-12-21", "5")
+	f.handle(f.logged("2026-12-21", "7"))
+	f.handle(deadLettered)
+
+	f.assertWeek(f.weeks("2026-12-21", "2026-12-21")[0], "2026-12-21", 1, "7.00", "7.00")
+}
+
+func TestProjectorAppliesANewerEntryAfterADelete(t *testing.T) {
+	f := newDBFixture(t)
+
+	f.handle(f.logged("2026-12-21", "5"))
+	f.handle(f.deleted("2026-12-21"))
+	f.handle(f.logged("2026-12-21", "9"))
+
+	f.assertWeek(f.weeks("2026-12-21", "2026-12-21")[0], "2026-12-21", 1, "9.00", "9.00")
+}
+
+func TestProjectorIgnoresReplaysForADeletedHabit(t *testing.T) {
+	f := newDBFixture(t)
+
+	deadLettered := f.logged("2026-12-21", "5")
+	f.handle(f.logged("2026-12-22", "6"))
+	f.handle(f.habitDeleted())
+	f.handle(deadLettered)
+	f.handle(f.loggedAt(0, "2026-12-23", "1"))
+
+	if days := f.dailyValues(); days != 0 {
+		t.Fatalf("replays brought back %d day(s) of a deleted habit", days)
+	}
+	if weeks := f.weeks("2026-12-21", "2026-12-21"); len(weeks) != 0 {
+		t.Fatalf("replays brought back weeks of a deleted habit: %+v", weeks)
+	}
+	if n := f.count(`SELECT count(*) FROM analytics_day_versions WHERE habit_id = $1`, f.habitID); n != 0 {
+		t.Fatalf("deleted habit still has %d day version(s); the tombstone makes them unnecessary", n)
+	}
+}
+
+func TestProjectorTreatsEventsWithoutASequenceAsOldest(t *testing.T) {
+	f := newDBFixture(t)
+
+	f.handle(f.loggedAt(0, "2026-12-21", "5"))
+	f.handle(f.loggedAt(0, "2026-12-21", "6"))
+	f.assertWeek(f.weeks("2026-12-21", "2026-12-21")[0], "2026-12-21", 1, "6.00", "6.00")
+
+	f.handle(f.logged("2026-12-21", "8"))
+	f.handle(f.loggedAt(0, "2026-12-21", "3"))
+	f.assertWeek(f.weeks("2026-12-21", "2026-12-21")[0], "2026-12-21", 1, "8.00", "8.00")
 }
 
 func TestProjectorReportsEventsTheDatabaseRejectsAsPermanent(t *testing.T) {
