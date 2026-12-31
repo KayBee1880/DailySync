@@ -72,8 +72,8 @@ Full current-state and target-state diagrams: [docs/diagrams/architecture.md](do
 | Migrations | [golang-migrate](https://github.com/golang-migrate/migrate) | Plain paired up/down SQL files, applied explicitly rather than on app startup |
 | Auth | Argon2id + opaque session tokens | Memory-hard password hashing; DB-backed sessions (stored hashed) so logout revokes immediately, with no signing keys to manage |
 | Events | Kafka (KRaft) via [franz-go](https://github.com/twmb/franz-go), transactional outbox | Events are written in the same transaction as the data, so the database and the event stream can't disagree; pure-Go client with an idempotent producer |
-| Local dev | Docker Compose | Postgres and a single-node Kafka, one command |
-| *Planned* | Prometheus, Grafana | Observability, introduced in a later milestone |
+| Observability | Prometheus, Grafana, `log/slog` | Metrics pulled from every process, a dashboard provisioned from the repo, and structured logs with request IDs |
+| Local dev | Docker Compose | Postgres and a single-node Kafka, one command; Prometheus and Grafana behind a profile |
 
 ## Roadmap
 
@@ -86,7 +86,7 @@ Full current-state and target-state diagrams: [docs/diagrams/architecture.md](do
 - [x] **7. Analytics + notification consumers**
 - [x] **8. Retry handling, idempotency, dead-letter queues**
 - [x] **9. Dashboards + derived summaries**
-- [ ] 10. Observability, benchmarking, failure testing, deployment automation
+- [ ] 10. Observability, benchmarking, failure testing, deployment automation *(in progress: observability done; benchmarks and failure drills next, then containers and CI)*
 
 ## Getting started
 
@@ -140,7 +140,7 @@ Postgres is published on host port **5433** (not the default 5432) so it
 can run alongside other local Postgres instances.
 
 Config comes from environment variables (`DATABASE_URL`, `PORT`,
-`KAFKA_BROKERS`) — see
+`KAFKA_BROKERS`, `LOG_FORMAT`, and `METRICS_ADDR` per process) — see
 [.env.example](.env.example); the defaults already match the Compose
 Postgres service, so no `.env` file is required for local dev.
 
@@ -452,6 +452,41 @@ docker compose exec kafka /opt/kafka/bin/kafka-console-consumer.sh \
   --bootstrap-server localhost:9092 --topic dailysync.entries --from-beginning
 ```
 
+## Observability
+
+Every process logs structured lines with `log/slog` and serves Prometheus
+metrics on its own port. Prometheus and Grafana run in Docker Compose under
+the `observability` profile:
+
+```bash
+docker compose --profile observability up -d
+```
+
+- **Grafana:** http://localhost:3000 opens on the provisioned **DailySync**
+  dashboard (no login; local use only).
+- **Prometheus:** http://localhost:9090 (`/targets` shows what it scrapes).
+- **Raw metrics:** API `:9100`, outbox relay `:9101`, analytics worker
+  `:9102`, notification worker `:9103`, each at `/metrics`.
+
+| Metric | What it tells you |
+|---|---|
+| `up` | whether Prometheus can reach each process |
+| `dailysync_http_requests_total{route,status}`, `dailysync_http_request_duration_seconds{route}` | API traffic, errors and latency, by route pattern (`GET /habits/{id}/streak`) |
+| `dailysync_outbox_unpublished_events`, `dailysync_outbox_oldest_unpublished_age_seconds` | events waiting for the relay; reported by the API so it's visible while the relay is down |
+| `dailysync_outbox_published_total`, `dailysync_outbox_publish_errors_total` | what the relay published, and failed batches |
+| `dailysync_events_handled_total{consumer,event_type,outcome}` | what each worker did with each event: `applied`, `duplicate`, `stale`, `milestone_created`, ... |
+| `dailysync_event_age_seconds{consumer}` | seconds from the database write to the projection: how far `/weekly`, `/monthly` and `/dashboard` lag |
+| `dailysync_consumer_retries_total`, `..._outage_waits_total`, `..._dead_letters_total{reason}` | the retry and dead-letter handling at work |
+| `dailysync_db_pool_*` | database connections in use, idle, and waits |
+
+**Request IDs:** every response has an `X-Request-ID` header. Send your own
+(1–64 characters of letters, digits, `.`, `_`, `-`) and it's kept;
+otherwise one is generated. The same ID is on every log line for that
+request, so an error can be found from the header alone.
+
+Logs are `key=value` text by default; set `LOG_FORMAT=json` for one JSON
+object per line.
+
 ## Project structure
 
 ```
@@ -470,11 +505,14 @@ internal/
   platform/
     db/                # Postgres connection pool
     httpjson/          # shared JSON request/response helpers
-    httpserver/        # route table, health check
+    httpserver/        # route table, health check, request IDs + HTTP metrics
     outbox/            # transactional outbox: enqueue + relay loop
     kafka/             # Kafka client, topic setup, publisher, consumer loop, dead letters
     failure/           # marks errors that retrying can't fix
+    logging/           # slog setup, request IDs on log lines
+    metrics/           # Prometheus registry, /metrics server, pool + event metrics
 migrations/            # SQL schema migrations (golang-migrate)
+observability/         # Prometheus config, Grafana data source + dashboard
 docs/
   adr/                 # Architecture Decision Records
   diagrams/            # versioned Mermaid architecture diagrams

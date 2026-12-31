@@ -134,12 +134,42 @@ same 7 queries for 3 habits or 20. Streaks are still computed on read, from
 one query for the last 60 entries of every habit. The week and month come
 from the analytics worker, so they can lag a write by about a second.
 
+## Observability (Milestone 10a)
+
+```mermaid
+flowchart LR
+    subgraph Procs["Go processes"]
+        API["API<br/>/metrics :9100"]
+        Relay["Outbox relay<br/>/metrics :9101"]
+        AW["Analytics worker<br/>/metrics :9102"]
+        NW["Notification worker<br/>/metrics :9103"]
+    end
+
+    Prom[("Prometheus<br/>scrapes every 5s")]
+    Graf["Grafana<br/>DailySync dashboard"]
+    PG[("PostgreSQL<br/>outbox")]
+
+    Prom --> API & Relay & AW & NW
+    Graf -->|PromQL| Prom
+    API -.->|outbox backlog,<br/>read on scrape| PG
+```
+
+Each process logs structured lines with `log/slog` and serves Prometheus
+metrics on its own port. The API adds a request ID to every request (echoed
+in `X-Request-ID`) and counts requests by route pattern. The workers report
+events handled by outcome, retries, dead letters, and **event age**: the
+seconds from the database write to the projection, which is how far
+`/weekly`, `/monthly` and the dashboard lag. The API also reports the
+outbox backlog, so it stays visible while the relay is down. Prometheus and
+Grafana run in Docker Compose under the `observability` profile.
+
 ## Target — Event-Driven
 
 The outbox and relay have existed since Milestone 6, both workers since
 Milestone 7, dead-letter topics and ordered replays since Milestone 8, and
-goal events since Milestone 9a, and the dashboard since Milestone 9b. Next
-is observability (Milestone 10).
+goal events since Milestone 9a, the dashboard since Milestone 9b, and
+metrics, structured logs and a Grafana dashboard since Milestone 10a. Next
+are benchmarks and failure drills (10b), then containers and CI (10c).
 The outbox
 guarantees an event is published if and only if its database transaction
 actually committed, avoiding the dual-write problem of publishing directly
