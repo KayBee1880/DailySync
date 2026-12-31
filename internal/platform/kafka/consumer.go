@@ -4,7 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"log"
+	"log/slog"
 	"math/rand/v2"
 	"time"
 
@@ -34,11 +34,14 @@ type ConsumerConfig struct {
 	Topic           string
 	DeadLetterTopic string
 	Health          HealthCheck
+	Metrics         *ConsumerMetrics
 }
 
 type Consumer struct {
-	client *kgo.Client
-	proc   *processor
+	client  *kgo.Client
+	proc    *processor
+	metrics *ConsumerMetrics
+	group   string
 }
 
 func NewConsumer(cfg ConsumerConfig) (*Consumer, error) {
@@ -61,12 +64,14 @@ func NewConsumer(cfg ConsumerConfig) (*Consumer, error) {
 		return nil, fmt.Errorf("kafka: create consumer: %w", err)
 	}
 
-	c := &Consumer{client: client}
+	cfg.Metrics.start(cfg.Group)
+	c := &Consumer{client: client, metrics: cfg.Metrics, group: cfg.Group}
 	c.proc = &processor{
 		group:           cfg.Group,
 		deadLetterTopic: cfg.DeadLetterTopic,
 		maxAttempts:     maxAttempts,
 		health:          cfg.Health,
+		metrics:         cfg.Metrics,
 		backoff:         func(n int) time.Duration { return backoff(n, randomJitter) },
 		wait:            sleep,
 		produce:         c.produce,
@@ -93,7 +98,8 @@ func (c *Consumer) Run(ctx context.Context, handle Handler) error {
 
 		fetchFailed := false
 		fetches.EachError(func(topic string, partition int32, err error) {
-			log.Printf("kafka consumer: fetch %s/%d: %v", topic, partition, err)
+			slog.WarnContext(ctx, "kafka fetch failed", "topic", topic, "partition", partition, "err", err)
+			c.metrics.fetchError(c.group)
 			fetchFailed = true
 		})
 
@@ -132,7 +138,8 @@ func (c *Consumer) commit(ctx context.Context) {
 	defer cancel()
 
 	if err := c.client.CommitUncommittedOffsets(commitCtx); err != nil {
-		log.Printf("kafka consumer: commit offsets: %v", err)
+		slog.ErrorContext(ctx, "kafka offset commit failed", "err", err)
+		c.metrics.commitError(c.group)
 	}
 }
 
@@ -145,12 +152,15 @@ type processor struct {
 	wait            func(ctx context.Context, d time.Duration) bool
 	produce         func(ctx context.Context, r *kgo.Record) error
 	now             func() time.Time
+	metrics         *ConsumerMetrics
 }
 
 func (p *processor) handle(ctx context.Context, r *kgo.Record, handle Handler) bool {
 	attempts, outageWaits := 0, 0
 	for {
+		start := p.now()
 		err := handle(ctx, r.Value)
+		p.metrics.handled(p.group, p.now().Sub(start))
 		if err == nil {
 			return true
 		}
@@ -159,7 +169,7 @@ func (p *processor) handle(ctx context.Context, r *kgo.Record, handle Handler) b
 		}
 
 		if failure.IsPermanent(err) {
-			log.Printf("kafka consumer: %s: %v; not retrying", describe(r), err)
+			slog.WarnContext(ctx, "event failed permanently, not retrying", recordAttrs(r, "err", err)...)
 			return p.deadLetter(ctx, r, ReasonPermanent, err, attempts+1)
 		}
 
@@ -169,7 +179,9 @@ func (p *processor) handle(ctx context.Context, r *kgo.Record, handle Handler) b
 			}
 			d := p.backoff(outageWaits)
 			outageWaits++
-			log.Printf("kafka consumer: %s: a dependency is unavailable (%v), waiting %s without counting the attempt", describe(r), healthErr, d.Round(time.Millisecond))
+			p.metrics.outageWait(p.group)
+			slog.WarnContext(ctx, "a dependency is unavailable, waiting without counting the attempt",
+				recordAttrs(r, "wait", d.Round(time.Millisecond).String(), "err", healthErr)...)
 			if !p.wait(ctx, d) {
 				return false
 			}
@@ -178,12 +190,14 @@ func (p *processor) handle(ctx context.Context, r *kgo.Record, handle Handler) b
 
 		attempts++
 		if attempts >= p.maxAttempts {
-			log.Printf("kafka consumer: %s: %v; giving up after %d attempts", describe(r), err, attempts)
+			slog.ErrorContext(ctx, "event failed, giving up", recordAttrs(r, "attempts", attempts, "err", err)...)
 			return p.deadLetter(ctx, r, ReasonRetriesExhausted, err, attempts)
 		}
 
 		d := p.backoff(attempts - 1)
-		log.Printf("kafka consumer: %s: %v; attempt %d of %d failed, retrying in %s", describe(r), err, attempts, p.maxAttempts, d.Round(time.Millisecond))
+		p.metrics.retry(p.group)
+		slog.WarnContext(ctx, "event failed, retrying",
+			recordAttrs(r, "attempt", attempts, "max_attempts", p.maxAttempts, "wait", d.Round(time.Millisecond).String(), "err", err)...)
 		if !p.wait(ctx, d) {
 			return false
 		}
@@ -206,7 +220,8 @@ func (p *processor) deadLetter(ctx context.Context, r *kgo.Record, reason string
 	for tries := 0; ; tries++ {
 		err := p.produce(ctx, deadLetterRecord(r, p.deadLetterTopic, p.group, reason, cause, attempts, failedAt))
 		if err == nil {
-			log.Printf("kafka consumer: %s: sent to %s (%s)", describe(r), p.deadLetterTopic, reason)
+			p.metrics.deadLetter(p.group, reason)
+			slog.WarnContext(ctx, "event sent to the dead-letter topic", recordAttrs(r, "dead_letter_topic", p.deadLetterTopic, "reason", reason)...)
 			return true
 		}
 		if ctx.Err() != nil {
@@ -214,15 +229,16 @@ func (p *processor) deadLetter(ctx context.Context, r *kgo.Record, reason string
 		}
 
 		d := p.backoff(tries)
-		log.Printf("kafka consumer: %s: write to %s failed: %v; retrying in %s", describe(r), p.deadLetterTopic, err, d.Round(time.Millisecond))
+		slog.ErrorContext(ctx, "dead-letter write failed, retrying",
+			recordAttrs(r, "dead_letter_topic", p.deadLetterTopic, "wait", d.Round(time.Millisecond).String(), "err", err)...)
 		if !p.wait(ctx, d) {
 			return false
 		}
 	}
 }
 
-func describe(r *kgo.Record) string {
-	return fmt.Sprintf("%s/%d offset %d", r.Topic, r.Partition, r.Offset)
+func recordAttrs(r *kgo.Record, extra ...any) []any {
+	return append([]any{"topic", r.Topic, "partition", r.Partition, "offset", r.Offset}, extra...)
 }
 
 func backoff(n int, jitter func(limit time.Duration) time.Duration) time.Duration {

@@ -6,8 +6,11 @@ import (
 	"testing"
 	"time"
 
+	"github.com/prometheus/client_golang/prometheus"
+
 	"dailysync/internal/lifestyle"
 	"dailysync/internal/platform/failure"
+	"dailysync/internal/platform/metrics"
 	"dailysync/internal/platform/outbox"
 )
 
@@ -91,7 +94,7 @@ func TestHandleReportsBadEventsAsPermanent(t *testing.T) {
 
 	for name, value := range cases {
 		t.Run(name, func(t *testing.T) {
-			err := NewProjector(nil, nil, nil).Handle(context.Background(), value)
+			err := NewProjector(nil, nil, nil, nil).Handle(context.Background(), value)
 			if !failure.IsPermanent(err) {
 				t.Fatalf("Handle = %v; want a permanent error so the event is dead-lettered without retries", err)
 			}
@@ -101,7 +104,44 @@ func TestHandleReportsBadEventsAsPermanent(t *testing.T) {
 
 func TestHandleIgnoresEventsNotificationsDoNotUse(t *testing.T) {
 	value := envelope(t, lifestyle.EventEntryDeleted, `{"user_id":"`+someUserID+`","habit_id":"`+someHabitID+`","date":"2026-12-28"}`)
-	if err := NewProjector(nil, nil, nil).Handle(context.Background(), value); err != nil {
+	reg := prometheus.NewRegistry()
+	if err := NewProjector(nil, nil, nil, metrics.NewEventMetrics(reg, consumerName)).Handle(context.Background(), value); err != nil {
 		t.Fatalf("Handle = %v; want nil for an event notifications don't use", err)
 	}
+
+	if got, nonZero := handledCount(t, reg, "EntryDeleted", metrics.OutcomeIgnored); got != 1 || nonZero != 1 {
+		t.Fatalf("ignored = %v, non-zero series = %d; want 1 and 1", got, nonZero)
+	}
+}
+
+func handledCount(t *testing.T, reg *prometheus.Registry, eventType, outcome string) (float64, int) {
+	t.Helper()
+
+	families, err := reg.Gather()
+	if err != nil {
+		t.Fatalf("gather: %v", err)
+	}
+
+	var value float64
+	nonZero := 0
+	for _, mf := range families {
+		if mf.GetName() != "dailysync_events_handled_total" {
+			continue
+		}
+		for _, m := range mf.GetMetric() {
+			labels := map[string]string{}
+			for _, l := range m.GetLabel() {
+				labels[l.GetName()] = l.GetValue()
+			}
+			v := m.GetCounter().GetValue()
+			if v > 0 {
+				nonZero++
+			}
+			if labels["event_type"] == eventType && labels["outcome"] == outcome {
+				value = v
+			}
+		}
+	}
+
+	return value, nonZero
 }

@@ -6,15 +6,18 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"reflect"
 	"testing"
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/prometheus/client_golang/prometheus"
 
 	"dailysync/internal/goals"
 	"dailysync/internal/lifestyle"
 	"dailysync/internal/platform/db"
 	"dailysync/internal/platform/failure"
+	"dailysync/internal/platform/metrics"
 	"dailysync/internal/platform/outbox"
 )
 
@@ -44,7 +47,7 @@ func newDBFixture(t *testing.T) *dbFixture {
 		t.Fatalf("connect: %v", err)
 	}
 
-	f := &dbFixture{t: t, pool: pool, p: NewProjector(pool), userID: newUUID(t), habitID: newUUID(t)}
+	f := &dbFixture{t: t, pool: pool, p: NewProjector(pool, nil), userID: newUUID(t), habitID: newUUID(t)}
 	t.Cleanup(func() {
 		ctx := context.Background()
 		pool.Exec(ctx, `DELETE FROM analytics_daily_values WHERE habit_id = $1`, f.habitID)
@@ -466,5 +469,57 @@ func TestProjectorRemovesADeletedHabitsGoalAndMonths(t *testing.T) {
 	}
 	if n := f.count(`SELECT count(*) FROM analytics_goals WHERE habit_id = $1`, f.habitID); n != 0 {
 		t.Fatalf("deleted habit still has %d goal row(s)", n)
+	}
+}
+
+func TestProjectorCountsEachOutcome(t *testing.T) {
+	f := newDBFixture(t)
+	reg := prometheus.NewRegistry()
+	f.p = NewProjector(f.pool, metrics.NewEventMetrics(reg, consumerName))
+
+	older := f.logged("2026-12-21", "5")
+	newer := f.logged("2026-12-21", "7")
+	f.handle(newer)
+	f.handle(newer)
+	f.handle(older)
+	f.handle(f.habitDeleted())
+	f.handle(f.logged("2026-12-22", "3"))
+
+	want := map[[2]string]float64{
+		{lifestyle.EventEntryLogged, "applied"}:                1,
+		{lifestyle.EventEntryLogged, metrics.OutcomeDuplicate}: 1,
+		{lifestyle.EventEntryLogged, "stale"}:                  1,
+		{lifestyle.EventHabitDeleted, "applied"}:               1,
+		{lifestyle.EventEntryLogged, "habit_gone"}:             1,
+	}
+	families, err := reg.Gather()
+	if err != nil {
+		t.Fatalf("gather: %v", err)
+	}
+
+	got := map[[2]string]float64{}
+	var ages uint64
+	for _, mf := range families {
+		for _, m := range mf.GetMetric() {
+			labels := map[string]string{}
+			for _, l := range m.GetLabel() {
+				labels[l.GetName()] = l.GetValue()
+			}
+			switch mf.GetName() {
+			case "dailysync_events_handled_total":
+				if v := m.GetCounter().GetValue(); v > 0 {
+					got[[2]string{labels["event_type"], labels["outcome"]}] = v
+				}
+			case "dailysync_event_age_seconds":
+				ages = m.GetHistogram().GetSampleCount()
+			}
+		}
+	}
+
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("outcomes = %v; want %v", got, want)
+	}
+	if ages != 4 {
+		t.Fatalf("event ages observed = %d; want 4, every outcome but the duplicate", ages)
 	}
 }

@@ -2,7 +2,7 @@ package main
 
 import (
 	"context"
-	"log"
+	"log/slog"
 	"os"
 	"os/signal"
 	"strings"
@@ -14,19 +14,27 @@ import (
 	"dailysync/internal/notifications"
 	"dailysync/internal/platform/db"
 	"dailysync/internal/platform/kafka"
+	"dailysync/internal/platform/logging"
+	"dailysync/internal/platform/metrics"
 )
 
 func main() {
+	logging.Setup("notification-worker")
 	if err := run(); err != nil {
-		log.Fatal(err)
+		slog.Error("notification-worker failed", "err", err)
+		os.Exit(1)
 	}
 }
 
 func run() error {
 	databaseURL := getenv("DATABASE_URL", "postgres://dailysync:dailysync@localhost:5433/dailysync?sslmode=disable")
 	brokers := strings.Split(getenv("KAFKA_BROKERS", "localhost:9092"), ",")
+	metricsAddr := getenv("METRICS_ADDR", ":9103")
 
-	startupCtx, cancelStartup := context.WithTimeout(context.Background(), 15*time.Second)
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	startupCtx, cancelStartup := context.WithTimeout(ctx, 15*time.Second)
 	defer cancelStartup()
 
 	pool, err := db.NewPool(startupCtx, databaseURL)
@@ -35,6 +43,9 @@ func run() error {
 	}
 	defer pool.Close()
 
+	reg := metrics.NewRegistry()
+	reg.MustRegister(metrics.NewPoolCollector(pool))
+
 	consumer, err := kafka.NewConsumer(kafka.ConsumerConfig{
 		Brokers:         brokers,
 		ClientID:        "dailysync-notification-worker",
@@ -42,6 +53,7 @@ func run() error {
 		Topic:           lifestyle.EntriesTopic,
 		DeadLetterTopic: notifications.DeadLetterTopic,
 		Health:          pool.Ping,
+		Metrics:         kafka.NewConsumerMetrics(reg),
 	})
 	if err != nil {
 		return err
@@ -56,14 +68,17 @@ func run() error {
 	}
 
 	lifestyleService := lifestyle.NewService(pool)
-	projector := notifications.NewProjector(pool, goals.NewService(pool, lifestyleService), lifestyleService)
+	projector := notifications.NewProjector(pool, goals.NewService(pool, lifestyleService), lifestyleService,
+		metrics.NewEventMetrics(reg, "notifications"))
 
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
+	if err := metrics.Start(ctx, metricsAddr, reg); err != nil {
+		return err
+	}
 
-	log.Printf("notification worker started: group %s, topic %s, dead letters %s, brokers %v", notifications.ConsumerGroup, lifestyle.EntriesTopic, notifications.DeadLetterTopic, brokers)
+	slog.Info("notification worker started",
+		"group", notifications.ConsumerGroup, "topic", lifestyle.EntriesTopic, "dead_letter_topic", notifications.DeadLetterTopic, "brokers", brokers)
 	err = consumer.Run(ctx, projector.Handle)
-	log.Println("notification worker stopped")
+	slog.Info("notification-worker stopped")
 	return err
 }
 

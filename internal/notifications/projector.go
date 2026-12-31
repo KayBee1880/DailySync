@@ -5,7 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"log"
+	"log/slog"
 	"strings"
 	"time"
 
@@ -16,6 +16,7 @@ import (
 	"dailysync/internal/goals"
 	"dailysync/internal/lifestyle"
 	"dailysync/internal/platform/failure"
+	"dailysync/internal/platform/metrics"
 	"dailysync/internal/platform/outbox"
 )
 
@@ -54,10 +55,14 @@ type Projector struct {
 	consumer string
 	streaks  StreakSource
 	habits   HabitSource
+	metrics  *metrics.EventMetrics
 }
 
-func NewProjector(pool *pgxpool.Pool, streaks StreakSource, habits HabitSource) *Projector {
-	return &Projector{pool: pool, consumer: consumerName, streaks: streaks, habits: habits}
+func NewProjector(pool *pgxpool.Pool, streaks StreakSource, habits HabitSource, m *metrics.EventMetrics) *Projector {
+	m.Expect(lifestyle.EventEntryLogged, metrics.OutcomeDuplicate, "no_milestone", "milestone_created")
+	m.Expect(lifestyle.EventHabitDeleted, metrics.OutcomeDuplicate, "habit_removed")
+
+	return &Projector{pool: pool, consumer: consumerName, streaks: streaks, habits: habits, metrics: m}
 }
 
 func (p *Projector) Handle(ctx context.Context, value []byte) error {
@@ -71,22 +76,24 @@ func (p *Projector) Handle(ctx context.Context, value []byte) error {
 		return failure.Permanent(fmt.Errorf("notifications: %s %s: %w", ev.EventType, ev.EventID, err))
 	}
 	if e == nil {
+		p.metrics.Handled(ev.EventType, metrics.OutcomeIgnored)
 		return nil
 	}
 
-	var outcome string
+	var outcome, message string
+	var streakDays int
 	err = pgx.BeginFunc(ctx, p.pool, func(tx pgx.Tx) error {
 		first, err := markProcessed(ctx, tx, p.consumer, ev.EventID)
 		if err != nil {
 			return err
 		}
 		if !first {
-			outcome = "skipped duplicate"
+			outcome, message = metrics.OutcomeDuplicate, "skipped duplicate event"
 			return nil
 		}
 
 		if e.kind == habitDeleted {
-			outcome = "removed the habit's notifications"
+			outcome, message = "habit_removed", "removed the habit's notifications"
 			return deleteForHabit(ctx, tx, e.habitID)
 		}
 
@@ -95,11 +102,11 @@ func (p *Projector) Handle(ctx context.Context, value []byte) error {
 			return err
 		}
 		if n == nil {
-			outcome = "no new milestone"
+			outcome, message = "no_milestone", "no new milestone"
 			return nil
 		}
 
-		outcome = fmt.Sprintf("created a %d-day streak notification", n.StreakDays)
+		outcome, message, streakDays = "milestone_created", "created a streak notification", n.StreakDays
 		return insertMilestone(ctx, tx, *n, e.userID)
 	})
 
@@ -110,7 +117,17 @@ func (p *Projector) Handle(ctx context.Context, value []byte) error {
 		return fmt.Errorf("notifications: %s %s: %w", ev.EventType, ev.EventID, err)
 	}
 
-	log.Printf("notifications: %s %s: %s", ev.EventType, ev.EventID, outcome)
+	p.metrics.Handled(ev.EventType, outcome)
+	if outcome != metrics.OutcomeDuplicate {
+		p.metrics.Age(ev.OccurredAt)
+	}
+
+	attrs := []any{"event_type", ev.EventType, "event_id", ev.EventID, "sequence", ev.Sequence, "outcome", outcome}
+	if streakDays > 0 {
+		attrs = append(attrs, "streak_days", streakDays)
+	}
+	slog.InfoContext(ctx, message, attrs...)
+
 	return nil
 }
 

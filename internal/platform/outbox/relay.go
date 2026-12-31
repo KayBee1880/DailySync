@@ -3,7 +3,7 @@ package outbox
 import (
 	"context"
 	"fmt"
-	"log"
+	"log/slog"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -19,10 +19,11 @@ type Relay struct {
 	publisher Publisher
 	batchSize int
 	interval  time.Duration
+	metrics   *RelayMetrics
 }
 
-func NewRelay(pool *pgxpool.Pool, publisher Publisher, batchSize int, interval time.Duration) *Relay {
-	return &Relay{pool: pool, publisher: publisher, batchSize: batchSize, interval: interval}
+func NewRelay(pool *pgxpool.Pool, publisher Publisher, batchSize int, interval time.Duration, m *RelayMetrics) *Relay {
+	return &Relay{pool: pool, publisher: publisher, batchSize: batchSize, interval: interval, metrics: m}
 }
 
 func (r *Relay) Run(ctx context.Context) error {
@@ -31,10 +32,11 @@ func (r *Relay) Run(ctx context.Context) error {
 		if ctx.Err() != nil {
 			return nil
 		}
+		r.metrics.batch(n, err)
 		if err != nil {
-			log.Printf("outbox relay: %v", err)
+			slog.ErrorContext(ctx, "outbox publish failed", "err", err)
 		} else if n > 0 {
-			log.Printf("outbox relay: published %d event(s)", n)
+			slog.InfoContext(ctx, "published events", "count", n)
 		}
 
 		if err == nil && n == r.batchSize {

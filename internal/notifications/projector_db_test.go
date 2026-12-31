@@ -50,7 +50,7 @@ func newDBFixture(t *testing.T) *dbFixture {
 		t:       t,
 		pool:    pool,
 		streaks: streaks,
-		p:       NewProjector(pool, streaks, &fakeHabits{name: "Pushups"}),
+		p:       NewProjector(pool, streaks, &fakeHabits{name: "Pushups"}, nil),
 		svc:     NewService(pool),
 		userID:  newUUID(t),
 		habitID: newUUID(t),

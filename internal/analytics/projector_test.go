@@ -9,10 +9,12 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/prometheus/client_golang/prometheus"
 
 	"dailysync/internal/goals"
 	"dailysync/internal/lifestyle"
 	"dailysync/internal/platform/failure"
+	"dailysync/internal/platform/metrics"
 	"dailysync/internal/platform/outbox"
 )
 
@@ -195,7 +197,7 @@ func TestHandleReportsBadEventsAsPermanent(t *testing.T) {
 
 	for name, value := range cases {
 		t.Run(name, func(t *testing.T) {
-			err := NewProjector(nil).Handle(context.Background(), value)
+			err := NewProjector(nil, nil).Handle(context.Background(), value)
 			if !failure.IsPermanent(err) {
 				t.Fatalf("Handle = %v; want a permanent error so the event is dead-lettered without retries", err)
 			}
@@ -204,7 +206,44 @@ func TestHandleReportsBadEventsAsPermanent(t *testing.T) {
 }
 
 func TestHandleIgnoresEventTypesAnalyticsDoesNotUse(t *testing.T) {
-	if err := NewProjector(nil).Handle(context.Background(), envelope(t, "GoalChanged", `{}`)); err != nil {
+	reg := prometheus.NewRegistry()
+	if err := NewProjector(nil, metrics.NewEventMetrics(reg, consumerName)).Handle(context.Background(), envelope(t, "GoalChanged", `{}`)); err != nil {
 		t.Fatalf("Handle = %v; want nil for an event analytics doesn't use", err)
 	}
+
+	if got, nonZero := handledCount(t, reg, "GoalChanged", metrics.OutcomeIgnored); got != 1 || nonZero != 1 {
+		t.Fatalf("ignored = %v, non-zero series = %d; want 1 and 1", got, nonZero)
+	}
+}
+
+func handledCount(t *testing.T, reg *prometheus.Registry, eventType, outcome string) (float64, int) {
+	t.Helper()
+
+	families, err := reg.Gather()
+	if err != nil {
+		t.Fatalf("gather: %v", err)
+	}
+
+	var value float64
+	nonZero := 0
+	for _, mf := range families {
+		if mf.GetName() != "dailysync_events_handled_total" {
+			continue
+		}
+		for _, m := range mf.GetMetric() {
+			labels := map[string]string{}
+			for _, l := range m.GetLabel() {
+				labels[l.GetName()] = l.GetValue()
+			}
+			v := m.GetCounter().GetValue()
+			if v > 0 {
+				nonZero++
+			}
+			if labels["event_type"] == eventType && labels["outcome"] == outcome {
+				value = v
+			}
+		}
+	}
+
+	return value, nonZero
 }

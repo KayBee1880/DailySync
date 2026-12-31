@@ -25,7 +25,7 @@ type Handlers struct {
 	Dashboard     *dashboard.Handler
 }
 
-func NewRouter(pool *pgxpool.Pool, h Handlers) http.Handler {
+func NewRouter(pool *pgxpool.Pool, h Handlers, m *Metrics) http.Handler {
 	mux := http.NewServeMux()
 	protected := func(handle http.HandlerFunc) http.Handler {
 		return h.Auth.RequireAuth(handle)
@@ -67,7 +67,7 @@ func NewRouter(pool *pgxpool.Pool, h Handlers) http.Handler {
 
 	mux.Handle("GET /dashboard", protected(h.Dashboard.Get))
 
-	return mux
+	return observe(mux, m)
 }
 
 func healthCheckHandler(pool *pgxpool.Pool) http.HandlerFunc {

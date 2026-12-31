@@ -2,7 +2,7 @@ package main
 
 import (
 	"context"
-	"log"
+	"log/slog"
 	"net/http"
 	"os"
 	"os/signal"
@@ -17,19 +17,28 @@ import (
 	"dailysync/internal/notifications"
 	"dailysync/internal/platform/db"
 	"dailysync/internal/platform/httpserver"
+	"dailysync/internal/platform/logging"
+	"dailysync/internal/platform/metrics"
+	"dailysync/internal/platform/outbox"
 )
 
 func main() {
+	logging.Setup("api")
 	if err := run(); err != nil {
-		log.Fatal(err)
+		slog.Error("api failed", "err", err)
+		os.Exit(1)
 	}
 }
 
 func run() error {
 	port := getenv("PORT", "8080")
 	databaseURL := getenv("DATABASE_URL", "postgres://dailysync:dailysync@localhost:5433/dailysync?sslmode=disable")
+	metricsAddr := getenv("METRICS_ADDR", ":9100")
 
-	startupCtx, cancelStartup := context.WithTimeout(context.Background(), 10*time.Second)
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	startupCtx, cancelStartup := context.WithTimeout(ctx, 10*time.Second)
 	defer cancelStartup()
 
 	pool, err := db.NewPool(startupCtx, databaseURL)
@@ -37,6 +46,9 @@ func run() error {
 		return err
 	}
 	defer pool.Close()
+
+	reg := metrics.NewRegistry()
+	reg.MustRegister(metrics.NewPoolCollector(pool), outbox.NewBacklogCollector(pool))
 
 	authService, err := auth.NewService(pool)
 	if err != nil {
@@ -58,15 +70,16 @@ func run() error {
 			Analytics:     analytics.NewHandler(analyticsService),
 			Notifications: notifications.NewHandler(notificationsService),
 			Dashboard:     dashboard.NewHandler(dashboardService),
-		}),
+		}, httpserver.NewMetrics(reg)),
 	}
 
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
+	if err := metrics.Start(ctx, metricsAddr, reg); err != nil {
+		return err
+	}
 
 	serveErr := make(chan error, 1)
 	go func() {
-		log.Printf("dailysync api listening on :%s", port)
+		slog.Info("dailysync api listening", "addr", ":"+port)
 		serveErr <- server.ListenAndServe()
 	}()
 
@@ -76,7 +89,7 @@ func run() error {
 			return err
 		}
 	case <-ctx.Done():
-		log.Println("shutting down...")
+		slog.Info("shutting down")
 		shutdownCtx, cancelShutdown := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancelShutdown()
 		if err := server.Shutdown(shutdownCtx); err != nil {

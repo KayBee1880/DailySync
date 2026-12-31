@@ -3,7 +3,7 @@ package analytics
 import (
 	"encoding/json"
 	"errors"
-	"log"
+	"log/slog"
 	"net/http"
 
 	"dailysync/internal/auth"
@@ -148,7 +148,7 @@ func writeError(w http.ResponseWriter, r *http.Request, err error) {
 	case errors.Is(err, ErrNotFound):
 		httpjson.Error(w, http.StatusNotFound, "not found")
 	default:
-		log.Printf("%s %s: %v", r.Method, r.URL.Path, err)
+		slog.ErrorContext(r.Context(), "request failed", "method", r.Method, "path", r.URL.Path, "err", err)
 		httpjson.Error(w, http.StatusInternalServerError, "internal server error")
 	}
 }
