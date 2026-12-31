@@ -5,7 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"log"
+	"log/slog"
 	"strings"
 	"time"
 
@@ -16,6 +16,7 @@ import (
 	"dailysync/internal/goals"
 	"dailysync/internal/lifestyle"
 	"dailysync/internal/platform/failure"
+	"dailysync/internal/platform/metrics"
 	"dailysync/internal/platform/outbox"
 )
 
@@ -56,13 +57,45 @@ const (
 	duplicate
 )
 
+func (o outcome) String() string {
+	switch o {
+	case applied:
+		return "applied"
+	case stale:
+		return "stale"
+	case habitGone:
+		return "habit_gone"
+	default:
+		return metrics.OutcomeDuplicate
+	}
+}
+
+func (o outcome) message() string {
+	switch o {
+	case applied:
+		return "applied event"
+	case stale:
+		return "skipped stale event, a newer change already applies"
+	case habitGone:
+		return "skipped event, the habit was deleted"
+	default:
+		return "skipped duplicate event"
+	}
+}
+
 type Projector struct {
 	pool     *pgxpool.Pool
 	consumer string
+	metrics  *metrics.EventMetrics
 }
 
-func NewProjector(pool *pgxpool.Pool) *Projector {
-	return &Projector{pool: pool, consumer: consumerName}
+func NewProjector(pool *pgxpool.Pool, m *metrics.EventMetrics) *Projector {
+	outcomes := []string{applied.String(), stale.String(), habitGone.String(), duplicate.String()}
+	for _, t := range []string{lifestyle.EventEntryLogged, lifestyle.EventEntryDeleted, lifestyle.EventHabitDeleted, goals.EventGoalSet, goals.EventGoalCleared} {
+		m.Expect(t, outcomes...)
+	}
+
+	return &Projector{pool: pool, consumer: consumerName, metrics: m}
 }
 
 func (p *Projector) Handle(ctx context.Context, value []byte) error {
@@ -76,6 +109,7 @@ func (p *Projector) Handle(ctx context.Context, value []byte) error {
 		return failure.Permanent(fmt.Errorf("analytics: %s %s: %w", ev.EventType, ev.EventID, err))
 	}
 	if c == nil {
+		p.metrics.Handled(ev.EventType, metrics.OutcomeIgnored)
 		return nil
 	}
 
@@ -99,15 +133,14 @@ func (p *Projector) Handle(ctx context.Context, value []byte) error {
 		return failure.Permanent(fmt.Errorf("analytics: %s %s, rejected by the database: %w", ev.EventType, ev.EventID, err))
 	case err != nil:
 		return fmt.Errorf("analytics: %s %s: %w", ev.EventType, ev.EventID, err)
-	case result == applied:
-		log.Printf("analytics: applied %s %s (sequence %d)", ev.EventType, ev.EventID, ev.Sequence)
-	case result == stale:
-		log.Printf("analytics: skipped stale %s %s (sequence %d), a newer change already applies", ev.EventType, ev.EventID, ev.Sequence)
-	case result == habitGone:
-		log.Printf("analytics: skipped %s %s (sequence %d), the habit was deleted", ev.EventType, ev.EventID, ev.Sequence)
-	default:
-		log.Printf("analytics: skipped duplicate %s %s", ev.EventType, ev.EventID)
 	}
+
+	p.metrics.Handled(ev.EventType, result.String())
+	if result != duplicate {
+		p.metrics.Age(ev.OccurredAt)
+	}
+	slog.InfoContext(ctx, result.message(),
+		"event_type", ev.EventType, "event_id", ev.EventID, "sequence", ev.Sequence, "outcome", result.String())
 
 	return nil
 }

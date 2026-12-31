@@ -1,0 +1,17 @@
+global:
+  scrape_interval: 5s
+  evaluation_interval: 5s
+
+scrape_configs:
+  - job_name: api
+    static_configs:
+      - targets: ["host.docker.internal:9100"]
+  - job_name: outbox-relay
+    static_configs:
+      - targets: ["host.docker.internal:9101"]
+  - job_name: analytics-worker
+    static_configs:
+      - targets: ["host.docker.internal:9102"]
+  - job_name: notification-worker
+    static_configs:
+      - targets: ["host.docker.internal:9103"]
